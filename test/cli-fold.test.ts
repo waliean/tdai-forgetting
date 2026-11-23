@@ -221,3 +221,30 @@ test("--json emits a FoldResult that JSON.parse accepts, and a no-op fold still 
     },
   );
 });
+
+test("a log whose lines name no record is not reported as a rename failure", () => {
+  // The fold aggregates nothing when every line is unparsable or carries an empty `hits`
+  // array, and that path returns before the rename. Judging it by "lines read but no
+  // archive" printed "rename failed — next fold would double-count" about a log that was
+  // never going to be renamed, which is the most alarming thing this command can say and
+  // was false. It also exits 3, which a scheduler reads as a broken run.
+  withCorpus(
+    (logPath) => {
+      writeFileSync(
+        logPath,
+        [
+          JSON.stringify({ at: "2026-10-26T12:00:00.000Z", hits: [] }),
+          "{ this line is torn",
+        ].join("\n") + "\n",
+      );
+    },
+    (dbPath, logPath) => {
+      const r = runCli(["fold", "--db", dbPath, "--log", logPath]);
+      assert.equal(r.status, 0, `a fold with nothing to fold is not a failure:\n${r.stdout}${r.stderr}`);
+      assert.doesNotMatch(r.stdout, /rename failed/);
+      assert.doesNotMatch(r.stdout, /double-count/);
+      assert.match(r.stdout, /no usable line; log left in place/);
+      assert.equal(r.stderr, "", "nothing alarming on stderr either");
+    },
+  );
+});
