@@ -44,6 +44,8 @@ import type {
 
 export const DEFAULT_EVICTION: EvictionConfig = {
   quota: 0,
+  // Quota-pass floor only; see the field doc on `EvictionConfig.minRetain` for why it is not
+  // a global survivor floor.
   minRetain: 100,
   archiveThreshold: 0.45,
   retireThreshold: 0.25,
@@ -55,7 +57,13 @@ export const DEFAULT_EVICTION: EvictionConfig = {
 export interface PlanOptions {
   pin?: PinOptions;
   cluster?: ClusterOptions;
-  /** Cap on how many records one plan may demote. Guards against a bad config wiping the corpus. */
+  /**
+   * Cap on how many records one plan may demote. Guards against a bad config wiping the corpus.
+   *
+   * Absent means no cap. Reachable from the CLI as `--max-evictions`; `applier.ts` enforces a
+   * share-based guard as well, because a plan loaded from `--plan <file>` never passes
+   * through here.
+   */
   maxEvictionsPerRun?: number;
 }
 

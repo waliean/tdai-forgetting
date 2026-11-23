@@ -30,8 +30,9 @@ import { parseArgs } from "node:util";
 import { corpusStats, loadRecords } from "./adapters/tdai-sqlite.ts";
 import { hasForgettingSchema, migrate } from "./migrate.ts";
 import { buildForgettingPlan, DEFAULT_EVICTION, type ForgettingPlanReport } from "./planner.ts";
-import { applyPlan, auditRun, auditSummary, reasonKey, type AuditSummary } from "./applier.ts";
+import { applyPlan, auditRun, auditSummary, MassEvictionRefused, reasonKey, type AuditSummary } from "./applier.ts";
 import { foldAccessLog, type FoldResult } from "./recall.ts";
+import { withFoldLock } from "./fold-lock.ts";
 import { DEFAULT_DECAY } from "./scoring.ts";
 import { coverageClimb, coverageReport, type CoverageReport } from "./coverage.ts";
 import {
@@ -112,7 +113,8 @@ Options:
   --vectors <table>      vec0 table to read for the probe's third channel (coverage only;
                          default l1_vec; pass an empty string to skip it)
   --quota <n>            Target active-record count; 0 disables (default 0)
-  --min-retain <n>       Hard floor on live records (default 100)
+  --min-retain <n>       Floor for quota-driven eviction only; other passes ignore it
+                         (default 100)
   --half-life <days>     Decay half-life (default ${DEFAULT_DECAY.halfLifeDays})
   --floor <0..1>         Decay floor (default ${DEFAULT_DECAY.floor})
   --archive <0..1>       Archive threshold (default 0.45)
@@ -127,6 +129,9 @@ Options:
   --plan <path>          Read a previously saved plan (apply only)
   --dry-run              Compute but do not write (apply only)
   --notes <text>         Note stored on the run row (apply only)
+  --max-evictions <n>    Cap how many records one plan may demote (plan/apply; default no cap)
+  --allow-mass-eviction  Write a plan that moves more than 30% of the corpus. Without this,
+                         such a plan is refused and nothing is written (apply only)
   --json                 Emit machine-readable JSON instead of a summary
 
 Supersede:
@@ -197,6 +202,8 @@ async function main(argv: string[]): Promise<number> {
       "sample-size": { type: "string" },
       "sample-out": { type: "string" },
       "false-supersede-rate": { type: "string" },
+      "max-evictions": { type: "string" },
+      "allow-mass-eviction": { type: "boolean", default: false },
       suggestions: { type: "boolean", default: false },
       limit: { type: "string" },
       run: { type: "string" },
@@ -253,6 +260,14 @@ async function main(argv: string[]): Promise<number> {
 
   const num = (raw: string | undefined, fallback: number): number =>
     raw === undefined ? fallback : Number(raw);
+
+  // `maxEvictionsPerRun` had no caller for as long as it existed: the option was documented
+  // in `PlanOptions`, tested in `planner.test.ts`, and reachable from nothing. So the fuse
+  // that says "one run may not demote the whole corpus" sat in the box while every real
+  // invocation passed `undefined` and the planner fell back to `Infinity`. Absent means no
+  // cap, which is the old behaviour; the point is that a cap is now expressible.
+  const maxEvictions = values["max-evictions"] === undefined ? undefined : num(values["max-evictions"], 0);
+  const planOptions = maxEvictions === undefined ? {} : { maxEvictionsPerRun: maxEvictions };
 
   const config = {
     decay: {
@@ -320,7 +335,7 @@ async function main(argv: string[]): Promise<number> {
 
   if (command === "plan") {
     const records = loadRecords(dbPath, { team_id: values.team, agent_id: values.agent, user_id: values.user });
-    const plan = buildForgettingPlan(records, config);
+    const plan = buildForgettingPlan(records, config, planOptions);
     if (values.out) {
       writeFileSync(values.out, JSON.stringify(plan, null, 2), "utf8");
       process.stdout.write(`plan written to ${values.out}\n`);
@@ -339,13 +354,26 @@ async function main(argv: string[]): Promise<number> {
       plan = JSON.parse(readFileSync(values.plan, "utf8")) as ForgettingPlanReport;
     } else {
       const records = loadRecords(dbPath, { team_id: values.team, agent_id: values.agent, user_id: values.user });
-      plan = buildForgettingPlan(records, config);
+      plan = buildForgettingPlan(records, config, planOptions);
     }
-    const result = applyPlan(dbPath, plan, {
-      dryRun: values["dry-run"],
-      notes: values.notes,
-      actor: "cli",
-    });
+    let result;
+    try {
+      result = applyPlan(dbPath, plan, {
+        dryRun: values["dry-run"],
+        notes: values.notes,
+        actor: "cli",
+        allowMassEviction: values["allow-mass-eviction"],
+      });
+    } catch (err) {
+      // A refusal is not a crash: nothing was written, the operator has a specific thing to
+      // do about it, and a stack trace would bury the instruction. Exit 2 keeps it distinct
+      // from 1 (bad invocation) and 3 (the fold could not archive).
+      if (err instanceof MassEvictionRefused) {
+        process.stderr.write(String(err.message) + "\n");
+        return 2;
+      }
+      throw err;
+    }
     process.stdout.write(
       [
         `run        ${result.runId}`,
@@ -432,7 +460,22 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write("error: --log is required for fold\n");
       return 1;
     }
-    const result = foldAccessLog(dbPath, logPath, { now: foldClock() });
+    // One fold at a time. A scheduler ticking over a slow fold, or an operator running the
+    // command while the scheduled one is in flight, would otherwise both read the same lines
+    // and both add them to `access_count` — silently changing what gets evicted later.
+    const attempt = withFoldLock(logPath, "cli fold", () => foldAccessLog(dbPath, logPath, { now: foldClock() }));
+    if (!attempt.locked) {
+      const holder = attempt.contention.heldBy;
+      process.stderr.write(
+        `error: another fold holds ${attempt.contention.path}` +
+          (holder ? ` (pid ${holder.pid}, started ${holder.startedAt}, actor ${holder.actor})` : " (holder unidentified)") +
+          `, ${attempt.contention.ageSeconds}s ago\n` +
+          `  nothing was read and nothing was written. If that process is gone, delete the lock file ` +
+          `by hand and fold again.\n`,
+      );
+      return 5;
+    }
+    const result = attempt.value;
     if (values.json) {
       process.stdout.write(JSON.stringify(result, null, 2) + "\n");
     } else {
@@ -598,20 +641,37 @@ async function main(argv: string[]): Promise<number> {
   return 1;
 }
 
-/** A fold that read lines but has no archive path lost the rename; a no-op fold has neither. */
+/**
+ * A fold that read lines but has no archive path lost the rename — unless none of those
+ * lines named a record.
+ *
+ * `foldAccessLog` returns early when it aggregated nothing (every line unparsable, or every
+ * `hits` array empty), and that early return does not rename. Judging that by "lines read but
+ * no archive" alone reported a rename failure for a log that was never going to be renamed,
+ * which is both wrong and the most alarming thing this command can print. Found 2026-11-23
+ * while checking the production log; the deployed patch has the same early return, so the fix
+ * belongs in the reporter rather than in the folded module.
+ *
+ * The log is left in place in that case. In practice it is a torn final line from a process
+ * that died mid-append, not a growing pile — `appendRecall` writes nothing when no hit
+ * qualifies.
+ */
 function isRenameFailure(result: FoldResult): boolean {
+  if (result.recordsTouched === 0) return false;
   return result.archivePath === undefined && result.linesRead > 0;
 }
 
 function renderFold(result: FoldResult, dbPath: string): string {
-  // "archived to" has three states, and only one of them is a problem. Collapsing
-  // "nothing was folded" into "the rename failed" would put the alarming text in
-  // front of an operator whose log simply had nothing left to fold.
+  // "archived to" has four states, and only one of them is a problem. Collapsing
+  // "nothing usable was folded" into "the rename failed" would put the alarming text in
+  // front of an operator whose log simply held no usable lines.
   const archived = result.archivePath
     ? result.archivePath
-    : result.linesRead > 0
-      ? FOLD_NOT_ARCHIVED
-      : "(nothing to fold)";
+    : result.linesRead === 0
+      ? "(nothing to fold)"
+      : result.recordsTouched === 0
+        ? "(no usable line; log left in place)"
+        : FOLD_NOT_ARCHIVED;
   const lines = [
     `log lines     ${result.linesRead}`,
     `records       ${result.recordsTouched}`,

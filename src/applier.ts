@@ -17,8 +17,59 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import type { ForgettingPlanReport } from "./planner.ts";
+import { DEFAULT_EVICTION, type ForgettingPlanReport } from "./planner.ts";
 import { hasForgettingSchema, migrate } from "./migrate.ts";
+
+/**
+ * The share of the live corpus a single apply may move before it needs explicit consent.
+ *
+ * Set from the same number `scripts/healthcheck.ts` uses for `evictionRate > 30% FAIL`, on
+ * purpose: one constant for "this run emptied a third of the corpus" means the guard that
+ * refuses it and the check that reports it cannot drift apart.
+ *
+ * Why a guard at all, and why here rather than in the planner: `apply --plan <file>` loads a
+ * plan from disk and never calls `buildForgettingPlan`, so the planner's own
+ * `maxEvictionsPerRun` cannot see that path. This is the only layer both paths share, and
+ * the write is the last reversible moment. Budgets that live in one caller are decoration
+ * for every other caller.
+ */
+export const MAX_EVICTION_SHARE = 0.3;
+
+/**
+ * Below this many records the share guard does not bind, for the same reason `evictionRate`
+ * stops reporting a percentage below `minRetain`: "2 of 3 archived" is 67% and describes a
+ * unit test, not a policy mistake. Reusing `minRetain` keeps one number for "a corpus big
+ * enough for a rate to mean anything" instead of inventing a second floor next to it.
+ *
+ * The guard is not the only defence on a small corpus — `--max-evictions` caps the plan
+ * itself, and `--plan <file>` still has the audit trail and `rollback-forgetting.mjs` behind
+ * it.
+ */
+const EVICTION_SHARE_MIN_PLAN = DEFAULT_EVICTION.minRetain;
+
+/** Thrown by `applyPlan` when a plan would move more than `MAX_EVICTION_SHARE`. */
+export class MassEvictionRefused extends Error {
+  // Plain fields rather than constructor parameter properties: this file is loaded by Node's
+  // type stripping, which rejects `constructor(readonly x: number)` outright. CONTRIBUTING
+  // says as much, and the whole repository's "clone and run, no build step" property depends
+  // on it.
+  readonly planned: number;
+  readonly total: number;
+  readonly share: number;
+
+  constructor(planned: number, total: number, share: number) {
+    super(
+      `refusing to apply: the plan moves ${planned} of ${total} record(s) (${(share * 100).toFixed(1)}%), ` +
+        `above the ${(MAX_EVICTION_SHARE * 100).toFixed(0)}% line\n` +
+        `  this is the shape of a mistyped threshold, not a policy run\n` +
+        `  nothing was written. Re-run with --allow-mass-eviction if this is intended.`,
+    );
+    this.name = "MassEvictionRefused";
+    this.planned = planned;
+    this.total = total;
+    this.share = share;
+  }
+}
 
 export interface ApplyOptions {
   dryRun?: boolean;
@@ -26,6 +77,13 @@ export interface ApplyOptions {
   notes?: string;
   /** Executor identity for the audit trail. */
   actor?: string;
+  /**
+   * Write even when the plan crosses `MAX_EVICTION_SHARE`.
+   *
+   * A boolean rather than a numeric override: the operator either read the warning and means
+   * it, or did not. A number would invite tuning the guard instead of acknowledging it.
+   */
+  allowMassEviction?: boolean;
 }
 
 export interface ApplyResult {
@@ -51,6 +109,14 @@ export function applyPlan(dbPath: string, plan: ForgettingPlanReport, opts: Appl
   const writable = targets.filter((d) => !isHardPinned(d));
   const archived = writable.filter((d) => d.decision === "archive").length;
   const retired = writable.filter((d) => d.decision === "retire").length;
+
+  // The mass-eviction guard runs on the dry run too. A rehearsal that would be refused on the
+  // real run is not a rehearsal of the real run, and finding that out after copying a database
+  // and waiting for a plan to build is the wrong moment.
+  const share = plan.total > 0 ? writable.length / plan.total : 0;
+  if (plan.total >= EVICTION_SHARE_MIN_PLAN && share > MAX_EVICTION_SHARE && !opts.allowMassEviction) {
+    throw new MassEvictionRefused(writable.length, plan.total, share);
+  }
 
   if (dryRun) {
     return { runId, dryRun, archived, retired, skippedPinned, auditRows: writable.length };

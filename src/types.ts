@@ -99,8 +99,16 @@ export interface EvictionConfig {
   /** Soft cap on active L1 records. 0 disables quota-driven eviction. */
   quota: number;
   /**
-   * Live records are never evicted below this count, whatever the quota says.
-   * Mirrors tdai's MIN_RETAIN gate: a guard rail, not a policy.
+   * Floor used by the **quota pass only**: quota-driven eviction never takes the live count
+   * below this, whatever `quota` says. Mirrors tdai's MIN_RETAIN gate.
+   *
+   * It is not a global survivor floor, and the old wording ("never evicted below this count,
+   * whatever the quota says") read as one. The threshold passes and the redundancy pass do
+   * not consult it. Keeping it quota-only was a deliberate decision on 2026-11-23 rather than
+   * an oversight: as a global floor it would silently cap the percentile retirement pass,
+   * whose whole point is to cut at the corpus's own bottom decile, and a small corpus would
+   * never retire anything. `MAX_EVICTION_SHARE` in `applier.ts` is the guard that covers the
+   * "a bad config moves too much in one run" case instead.
    */
   minRetain: number;
   /** Records scoring below this move to the archive tier. */
