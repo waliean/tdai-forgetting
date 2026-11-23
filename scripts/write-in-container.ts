@@ -1,0 +1,334 @@
+/**
+ * Run one of this repository's write commands with the container as the only writer.
+ *
+ * The problem this solves, measured on 2026-11-08 (`.agents/run/ledger-4.md` §X1): writing
+ * to the mounted WAL database from the Windows host while `tdai-memory-core` holds it does
+ * not merely leave a stale index — the two sides end up seeing *different databases* (865
+ * active records on the host, 859 inside the container, `integrity_check` reporting four
+ * "missing from index" rows), and the next `/v3/atomic/search` returns `500 disk I/O error`.
+ * Two processes on opposite sides of a bind mount cannot share a WAL. Writing from inside
+ * the container works, with no restart.
+ *
+ * This wrapper is therefore a thin, honest `docker exec`: it translates host paths to
+ * container paths, refuses unknown options, and makes no attempt to be clever about mounts.
+ * The prerequisites it checks are:
+ *
+ *   - the container mounts the database directory at `/data/tdai-memory`
+ *   - the container has this repository at `/repo`, read-only
+ *
+ * "Mounts" is the operative word: `--db` must live in the directory the container actually
+ * mounts, not merely be named `vectors.db`. Translating by file name sent a drill aimed at a
+ * copy to the production database instead (see `translateDb`), and a tool that silently
+ * reports on the wrong file is worse than one that refuses.
+ *
+ * The second prerequisite is not free: it is added by recreating `tdai-memory-core` with one
+ * extra `-v <repo>:/repo:ro`. That costs one restart, once, and buys every future write the
+ * ability to run without stopping the service.
+ *
+ *   node scripts/write-in-container.ts --cmd integrity --db <host db>
+ *   node scripts/write-in-container.ts --cmd fold      --db <host db> --log <host log>
+ *   node scripts/write-in-container.ts --cmd apply     --db <host db> --plan <host plan> --dry-run
+ *   node scripts/write-in-container.ts --cmd rollback  --db <host db> --run <run_id> [--records a,b]
+ *
+ * Exit codes: 0 ok, 1 the wrapped command failed, 2 usage or missing prerequisite.
+ */
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { basename, dirname, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const EXIT_OK = 0;
+const EXIT_FAILED = 1;
+const EXIT_USAGE = 2;
+
+const CONTAINER_DB_DIR = "/data/tdai-memory";
+const CONTAINER_WORK = "/work";
+const CONTAINER_REPO = "/repo";
+
+const VALUE_FLAGS = new Set(["--cmd", "--db", "--log", "--plan", "--run", "--records", "--container"]);
+/**
+ * Boolean flags passed straight through to the wrapped command.
+ *
+ * Deliberately short: the four wrapped commands understand `--dry-run` and nothing else
+ * that is also a flag. `--json`, `--out` and `--quota` belong to other commands, and
+ * `--out` would name a path inside the container that the operator cannot read back —
+ * passing it through would look like it worked. Unknown options are a usage error.
+ */
+const PASS_FLAGS = new Set(["--dry-run"]);
+/** Value-bearing pass-through flags. Forwarded as a pair, never path-translated. */
+const PASS_VALUE_FLAGS = new Set(["--notes"]);
+
+function fail(code: number, message: string): number {
+  console.error(`error: ${message}`);
+  return code;
+}
+
+function usage(): string {
+  return [
+    "usage: node scripts/write-in-container.ts --cmd <integrity|fold|apply|rollback> --db <path> [options]",
+    "",
+    "  --container <name>  default tdai-memory-core",
+    "  --cmd integrity     read-only self-check (index vs full scan vs view)",
+    "  --cmd fold          requires --log <path>",
+    "  --cmd apply         requires --plan <path>",
+    "  --cmd rollback      requires --run <run_id>; optional --records id1,id2",
+    "  --dry-run           passed through where the wrapped command understands it",
+    "",
+    "Prerequisites inside the container: the database directory at " + CONTAINER_DB_DIR,
+    "and this repository read-only at " + CONTAINER_REPO + ". Both are checked before running.",
+  ].join("\n");
+}
+
+interface Parsed {
+  container: string;
+  cmd: string;
+  db: string;
+  values: Map<string, string>;
+  pass: string[];
+}
+
+function parse(argv: string[]): Parsed | number {
+  const values = new Map<string, string>();
+  const pass: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    const eq = arg.indexOf("=");
+    const key = eq > 0 ? arg.slice(0, eq) : arg;
+    if (PASS_FLAGS.has(key)) {
+      pass.push(arg);
+      continue;
+    }
+    if (PASS_VALUE_FLAGS.has(key)) {
+      // `--notes fix the stale pin` has to survive as one value. Pushing the bare flag
+      // would leave the next word to be read as another option, which used to fail with
+      // "unknown option fix" — a usage error the operator could not act on.
+      const value = eq > 0 ? arg.slice(eq + 1) : (argv[++i] ?? "");
+      pass.push(key, value);
+      continue;
+    }
+    if (!VALUE_FLAGS.has(key)) {
+      // Unknown options are a usage error, never silently ignored: this wrapper runs
+      // destructive commands and a typo must not widen what they touch.
+      return fail(EXIT_USAGE, `unknown option ${arg}\n\n${usage()}`);
+    }
+    const value = eq > 0 ? arg.slice(eq + 1) : (argv[++i] ?? "");
+    values.set(key, value);
+  }
+
+  const cmd = values.get("--cmd") ?? "";
+  const db = values.get("--db") ?? "";
+  if (!cmd) return fail(EXIT_USAGE, `--cmd is required\n\n${usage()}`);
+  if (!db) return fail(EXIT_USAGE, `--db is required\n\n${usage()}`);
+  if (!["integrity", "fold", "apply", "rollback"].includes(cmd)) {
+    return fail(EXIT_USAGE, `unknown --cmd ${cmd}\n\n${usage()}`);
+  }
+  if (cmd === "fold" && !values.get("--log")) return fail(EXIT_USAGE, "--cmd fold requires --log <path>");
+  if (cmd === "apply" && !values.get("--plan")) return fail(EXIT_USAGE, "--cmd apply requires --plan <path>");
+  if (cmd === "rollback" && !values.get("--run")) return fail(EXIT_USAGE, "--cmd rollback requires --run <run_id>");
+
+  return {
+    container: values.get("--container") || "tdai-memory-core",
+    cmd,
+    db: resolve(db),
+    values,
+    pass,
+  };
+}
+
+function docker(args: string[], inherit = false): { status: number; stdout: string } {
+  const result = spawnSync("docker", args, {
+    encoding: "utf8",
+    stdio: inherit ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"],
+  });
+  return { status: result.status ?? -1, stdout: result.stdout ?? "" };
+}
+
+/** Check the two mounts this wrapper depends on, and say precisely which one is missing. */
+function checkPrerequisites(container: string): string | null {
+  const running = docker(["inspect", "-f", "{{.State.Running}}", container]);
+  if (running.status !== 0 || running.stdout.trim() !== "true") {
+    return `container ${container} is not running`;
+  }
+  const repo = docker(["exec", container, "test", "-f", `${CONTAINER_REPO}/src/cli.ts`]);
+  if (repo.status !== 0) {
+    return (
+      `the repository is not mounted at ${CONTAINER_REPO} inside ${container}. ` +
+      `Recreate the container with -v "<repo>:${CONTAINER_REPO}:ro" (one restart, ` +
+      `see docs/guides/不停服改库-2026-11-08.md)`
+    );
+  }
+  return null;
+}
+
+/**
+ * The host directory the container sees at `/data/tdai-memory`, or `null` if it has none.
+ *
+ * `docker inspect` is the only source for this: the container's view of the host filesystem
+ * is not derivable from the host side, and assuming "the file named vectors.db is the
+ * production one" is precisely the mistake `translateDb` exists to prevent.
+ */
+function containerDbSource(container: string): string | null {
+  const result = docker(["inspect", "-f", `{{range .Mounts}}{{.Destination}}={{.Source}}\n{{end}}`, container]);
+  if (result.status !== 0) return null;
+  for (const line of result.stdout.split("\n")) {
+    const at = line.indexOf("=");
+    if (at < 0) continue;
+    if (line.slice(0, at).replace(/\\/g, "/") !== CONTAINER_DB_DIR) continue;
+    return line.slice(at + 1);
+  }
+  return null;
+}
+
+/**
+ * Map a host path into the container's `/data/tdai-memory` tree, or `null` if it is not
+ * under the mounted directory.
+ *
+ * The sub-path carries over, so `E:/x/core/vectors.db` under a mount of `E:/x` becomes
+ * `/data/tdai-memory/core/vectors.db` — not `/data/tdai-memory/vectors.db`. Dropping the
+ * sub-path is what made the original version redirect any file named `vectors.db` to the
+ * container's own database. `path.relative` on Windows compares case-insensitively, so a
+ * drive letter written in either case is not a false mismatch.
+ */
+function translateUnder(hostPath: string, mountSource: string): string | null {
+  const sub = relative(mountSource, dirname(hostPath)).replace(/\\/g, "/");
+  if (sub === ".." || sub.startsWith("../")) return null;
+  return [CONTAINER_DB_DIR, sub, basename(hostPath)]
+    .filter((part) => part !== "" && part !== ".")
+    .join("/");
+}
+
+/**
+ * Where the named host database lives inside the container, or why it cannot be translated.
+ *
+ * Exported and pure so the refusal can be tested without Docker: the rule is "the file must
+ * sit under the directory the container mounts, and the sub-path carries over", and that
+ * rule is the whole point of the function. Everything else here is `docker inspect` plumbing.
+ *
+ * Translating by `basename` alone (the original version) silently redirected *any* host file
+ * called `vectors.db` to the container's own database. Measured on 2026-11-23: a copy at
+ * `.scratch/copy-test/vectors.db`, deliberately diverged to 926 active + 1 archived, was
+ * reported by the wrapper as production's 927 active — the tool read a different file than
+ * the one it was given and printed the result as success. A drill container whose mount *is*
+ * the database's parent directory happened to work, which is why the drill never caught it.
+ */
+export function translateDb(
+  hostDb: string,
+  mountSource: string | null,
+): { ok: true; path: string; source: string } | { ok: false; message: string } {
+  if (!mountSource) {
+    return { ok: false, message: `the container has no mount at ${CONTAINER_DB_DIR}, so no path can be translated` };
+  }
+  const path = translateUnder(hostDb, mountSource);
+  if (!path) {
+    return {
+      ok: false,
+      message:
+        `--db is not inside the directory the container mounts at ${CONTAINER_DB_DIR}.\n` +
+        `  given:               ${dirname(hostDb)}\n` +
+        `  container sees only: ${mountSource}\n` +
+        `Refusing because file-name translation would run this command against the ` +
+        `container's own database instead of the file you named. To work on a copy, run it in ` +
+        `a container that mounts that copy (see docs/guides/不停服改库-2026-11-08.md).`,
+    };
+  }
+  return { ok: true, path, source: mountSource };
+}
+
+function main(argv: string[]): number {
+  const parsed = parse(argv);
+  if (typeof parsed === "number") return parsed;
+
+  if (!existsSync(parsed.db)) return fail(EXIT_USAGE, `database not found: ${parsed.db}`);
+  if (basename(parsed.db) !== "vectors.db") {
+    return fail(EXIT_USAGE, `--db must point at a file named vectors.db, got ${parsed.db}`);
+  }
+  const prerequisite = checkPrerequisites(parsed.container);
+  if (prerequisite) return fail(EXIT_USAGE, prerequisite);
+
+  // Refuse a database the container does not actually see. Only the directory the
+  // container mounts at CONTAINER_DB_DIR can be translated; anything else would be mapped
+  // to that mount's path by name and quietly operate on a different file.
+  const source = containerDbSource(parsed.container);
+  const translated = translateDb(parsed.db, source);
+  if (!translated.ok) return fail(EXIT_USAGE, translated.message);
+  const dbInContainer = translated.path;
+  const rehosted = new Map<string, string>();
+  for (const flag of ["--log", "--plan"]) {
+    const hostPath = parsed.values.get(flag);
+    if (!hostPath) continue;
+    const absolute = resolve(hostPath);
+    if (!existsSync(absolute)) return fail(EXIT_USAGE, `${flag} file not found: ${absolute}`);
+    // The access log normally lives beside the database on the same volume, so it is already
+    // visible. Anything else has to be brought in: `docker exec` cannot add a mount, so the
+    // file is copied. Copying (rather than refusing) keeps the wrapper usable from any
+    // directory instead of demanding the operator place files in one specific spot.
+    const visible = translateUnder(absolute, translated.source);
+    if (visible) {
+      rehosted.set(flag, visible);
+      continue;
+    }
+    const target = flag === "--plan" ? `${CONTAINER_WORK}/plan.json` : `${CONTAINER_WORK}/${basename(absolute)}`;
+    // `/work` does not exist in the image; `docker cp` will not create a missing parent.
+    docker(["exec", parsed.container, "mkdir", "-p", CONTAINER_WORK]);
+    // A folded log is renamed after a successful fold, so a stale copy inside the container
+    // must be removed first or the next fold would fold the same lines twice.
+    docker(["exec", parsed.container, "rm", "-f", target]);
+    const copy = docker(["cp", absolute, `${parsed.container}:${target}`]);
+    if (copy.status !== 0) return fail(EXIT_FAILED, `could not copy ${flag} into the container`);
+    rehosted.set(flag, target);
+  }
+
+  const args: string[] = [];
+  switch (parsed.cmd) {
+    case "integrity":
+      args.push("node", `${CONTAINER_REPO}/scripts/db-probe.mjs`, dbInContainer);
+      break;
+    case "fold":
+      args.push(
+        "node",
+        "--import",
+        "tsx",
+        `${CONTAINER_REPO}/src/cli.ts`,
+        "fold",
+        "--db",
+        dbInContainer,
+        "--log",
+        rehosted.get("--log") as string,
+      );
+      break;
+    case "apply":
+      args.push(
+        "node",
+        "--import",
+        "tsx",
+        `${CONTAINER_REPO}/src/cli.ts`,
+        "apply",
+        "--db",
+        dbInContainer,
+        "--plan",
+        rehosted.get("--plan") as string,
+      );
+      break;
+    case "rollback": {
+      const runId = parsed.values.get("--run") as string;
+      args.push("node", `${CONTAINER_REPO}/scripts/rollback-forgetting.mjs`, runId, dbInContainer);
+      const records = parsed.values.get("--records");
+      if (records) args.push("--records", records);
+      break;
+    }
+    default:
+      return fail(EXIT_USAGE, `unknown command ${parsed.cmd}`);
+  }
+  args.push(...parsed.pass);
+
+  console.log(`docker exec ${parsed.container} ${args.join(" ")}`);
+  const result = docker(["exec", parsed.container, ...args], true);
+  return result.status === 0 ? EXIT_OK : EXIT_FAILED;
+}
+
+// Only run when invoked as a script. The pure translation rule is exported so a test can
+// exercise the refusal without Docker in the way; a top-level `main` call would make
+// importing the module run the tool.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = main(process.argv.slice(2));
+}
