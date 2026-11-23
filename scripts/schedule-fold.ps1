@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 <#
   Register (or remove) the scheduled fold.
 
@@ -15,8 +15,16 @@
 
   The task action is `node scripts/write-in-container.ts --cmd fold`, not a bare `docker
   exec`, so the path translation and the mount checks are the same code the manual run uses.
-  Exit codes come back through: 0 ok, 1 the fold failed, 2 usage, 3 the log could not be
-  archived, 5 another fold holds the lock. Codes 3 and 5 are the two that need a human.
+  Exit codes come back through unchanged: 0 ok, 2 usage, 3 the log could not be archived,
+  5 another fold holds the lock, anything else the wrapped command's own failure. Codes 3 and
+  5 are the two that need a human, and they are only distinguishable because
+  `write-in-container.ts` forwards the wrapped code instead of flattening it to 1.
+
+  Registering does NOT run the fold. The trigger is anchored one interval in the future, so the
+  first tick is a tick, not a side effect. Before 2026-11-23 it was anchored at "today 00:05",
+  which is in the past for most of the day: measured with a probe task, registering fired it
+  within five seconds, so the documented "register only" command folded production on the spot.
+  `-RunNow` is the only thing that runs a fold during setup.
 
   Usage:
     pwsh -File scripts/schedule-fold.ps1 -RepoRoot E:\tdai-forgetting -WhatIf
@@ -34,6 +42,11 @@ param(
   # with that name fails to bind with "conflicts with the alias of parameter Debug".
   [string]$DbPath = 'E:/dsh-data/tdai-data/core/vectors.db',
   [string]$LogPath = 'E:/dsh-data/tdai-data/core/recall-access.jsonl',
+  # The container the wrapper should talk to. Empty means the wrapper's own default
+  # (tdai-memory-core). Named here so a drill can point the whole path — task, wrapper, fold —
+  # at a container that mounts a *copy*, which is the only way to prove the scheduled path
+  # works without folding production to find out.
+  [string]$Container = '',
   [switch]$Remove,
   [switch]$RunNow,
   [switch]$WhatIf
@@ -52,15 +65,23 @@ if (-not (Test-Path -LiteralPath $wrapper)) {
 # have. Pinning it here is the difference between a task that works and one that fails at
 # 03:00 with a code nobody sees.
 $node = (Get-Command node -ErrorAction Stop).Source
-$argsLine = @(
+$argParts = @(
   "`"$wrapper`"",
   '--cmd', 'fold',
   '--db', "`"$DbPath`"",
   '--log', "`"$LogPath`""
-) -join ' '
+)
+if ($Container) { $argParts += @('--container', "`"$Container`"") }
+$argsLine = $argParts -join ' '
 
 $action = New-ScheduledTaskAction -Execute $node -Argument $argsLine -WorkingDirectory $repoFull
-$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(5) `
+# Anchored one interval ahead, not at "today 00:05". A `-Once -At` boundary in the past makes
+# the Task Scheduler fire the task immediately: measured 2026-11-23 with a probe task registered
+# at 20:55 whose trigger said 00:05 — it ran within five seconds and then again on every
+# repetition. For a fold that means `-WhatIf`-less registration would have folded the
+# production log on the spot, which is exactly what "registering changes no data" promises it
+# does not do. `-At (Get-Date).AddMinutes($EveryMinutes)` makes the first tick a tick.
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes($EveryMinutes) `
   -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes)
 $settings = New-ScheduledTaskSettingsSet `
   -StartWhenAvailable `
@@ -97,21 +118,55 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Se
 Write-Host 'registered'
 
 if ($RunNow) {
-  # Run it once now, so "registered" and "works" are the same statement. Start-ScheduledTask
-  # returns before the task finishes; poll for the exit code instead of pretending otherwise.
+  # Run it once now, so "registered" and "works" are the same statement.
+  #
+  # Two things this loop must not do, both measured on 2026-11-23 with a throwaway task that
+  # slept 8 seconds:
+  #
+  #   1. It must not read `LastTaskResult` before the task has finished. While a task is
+  #      running, the Task Scheduler reports 267009 (0x41301, "the task is currently running")
+  #      and updates `LastRunTime` to the moment it started — so the old condition
+  #      (`LastTaskResult` non-null AND `LastRunTime` within 5 minutes) was true from the first
+  #      tick, printed 267009 as if it were the fold's exit code, and exited 1. Every real
+  #      fold of a non-empty log takes longer than zero, so “-RunNow says the fold failed” was
+  #      the ordinary case, not the edge. The loop now waits for `State -ne Running` as well.
+  #   2. It must not report a *previous* run's result. `LastRunTime` starts at 1999-11-30 with
+  #      result 267011 (0x41303, "not yet run"); a run left over from an earlier manual start
+  #      would otherwise be read as this invocation's outcome. The anchor is the timestamp
+  #      taken just before `Start-ScheduledTask`, and only a `LastRunTime` at or after it
+  #      counts. The two-second grace exists because `LastRunTime` is stored to the second:
+  #      starting at 20:58:01.9 and recording 20:58:01 would make a strict `-ge` never match,
+  #      and the loop would then wait for the *next* hourly tick and time out instead.
+  #
+  # Exit code: the task's own code, so 3 (counters committed, log not archived) and 5 (another
+  # fold holds the lock) reach the caller instead of collapsing into 1. Those two call for
+  # different actions, which is why the runbook lists them separately.
+  $startedAt = (Get-Date).AddSeconds(-2)
   Start-ScheduledTask -TaskName $TaskName
+  $result = $null
   for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Seconds 2
+    $task = Get-ScheduledTask -TaskName $TaskName
     $info = Get-ScheduledTaskInfo -TaskName $TaskName
-    if ($null -ne $info.LastTaskResult -and $info.LastRunTime -gt (Get-Date).AddMinutes(-5)) {
-      Write-Host "last result $($info.LastTaskResult)"
-      # 0 is the only success. 3 = the log could not be archived (counters committed, log
-      # still there, next fold double-counts). 5 = another fold held the lock, which under a
-      # one-minute-apart schedule means the previous tick is still running.
-      if ($info.LastTaskResult -ne 0) { exit 1 }
-      exit 0
+    # 'Ready', not '-ne Running': a task that is queued has not produced a result either, and
+    # reading LastTaskResult there reports the previous run as if it were this one's.
+    if ($task.State -eq 'Ready' -and $info.LastRunTime -ge $startedAt) {
+      $result = [int]$info.LastTaskResult
+      break
     }
   }
-  Write-Host 'task did not report a result within 120 seconds'
-  exit 1
+  if ($null -eq $result) {
+    $state = (Get-ScheduledTask -TaskName $TaskName).State
+    Write-Host "task did not report a result within 120 seconds (state: $state)"
+    exit 1
+  }
+  Write-Host "last result $result"
+  if ($result -ne 0) {
+    # 3 = the log could not be archived (counters committed, log still there, next fold
+    # double-counts). 5 = another fold held the lock, which under a one-hour schedule means
+    # the previous tick is still running. Anything else is the wrapped command's own failure.
+    Write-Host 'the fold did not succeed; see docs/guides/折叠与淘汰-runbook-2026-11-23.md §二'
+    exit $result
+  }
+  exit 0
 }
