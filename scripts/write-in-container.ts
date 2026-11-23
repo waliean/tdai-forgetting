@@ -30,14 +30,19 @@
  *   node scripts/write-in-container.ts --cmd apply     --db <host db> --plan <host plan> --dry-run
  *   node scripts/write-in-container.ts --cmd rollback  --db <host db> --run <run_id> [--records a,b]
  *
- * Exit codes: 0 ok, 1 the wrapped command failed, 2 usage or missing prerequisite.
+ * Exit codes: 0 ok, 2 usage or missing prerequisite, and otherwise **the wrapped command's own
+ * code**, passed through unchanged. That matters for exactly two values: `3` (the fold committed
+ * its counters but could not archive the log — folding again would double-count) and `5`
+ * (another fold holds the lock — nothing was read, retry later). The scheduler in
+ * `scripts/schedule-fold.ps1` tells those apart to decide whether a human is needed, and the
+ * runbook's table names them. Flattening every failure to `1` made both indistinguishable from
+ * "the fold threw", which is the one case that needs a different response entirely.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const EXIT_OK = 0;
 const EXIT_FAILED = 1;
 const EXIT_USAGE = 2;
 
@@ -49,14 +54,27 @@ const VALUE_FLAGS = new Set(["--cmd", "--db", "--log", "--plan", "--run", "--rec
 /**
  * Boolean flags passed straight through to the wrapped command.
  *
- * Deliberately short: the four wrapped commands understand `--dry-run` and nothing else
- * that is also a flag. `--json`, `--out` and `--quota` belong to other commands, and
- * `--out` would name a path inside the container that the operator cannot read back —
- * passing it through would look like it worked. Unknown options are a usage error.
+ * Deliberately short: the four wrapped commands understand `--dry-run` and
+ * `--allow-mass-eviction` and nothing else that is also a flag. `--json`, `--out` and `--quota`
+ * belong to other commands, and `--out` would name a path inside the container that the
+ * operator cannot read back — passing it through would look like it worked. Unknown options are
+ * a usage error.
+ *
+ * `--allow-mass-eviction` is here because the runbook recommends this wrapper for `apply`, and
+ * without it the documented escape hatch from the 30% refusal was unreachable through the
+ * recommended tool: the guard's own error message says "re-run with --allow-mass-eviction",
+ * and this wrapper answered "unknown option".
  */
-const PASS_FLAGS = new Set(["--dry-run"]);
-/** Value-bearing pass-through flags. Forwarded as a pair, never path-translated. */
-const PASS_VALUE_FLAGS = new Set(["--notes"]);
+const PASS_FLAGS = new Set(["--dry-run", "--allow-mass-eviction"]);
+/**
+ * Value-bearing pass-through flags. Forwarded as a pair, never path-translated.
+ *
+ * `--max-evictions` caps how many records one plan may demote. It only bites when the *planner*
+ * builds the plan, which is why `apply` must be allowed without `--plan` here: with a plan file
+ * the CLI refuses the combination outright (exit 2), and the wrapper used to make that the only
+ * possible shape by requiring `--plan` for `apply`.
+ */
+const PASS_VALUE_FLAGS = new Set(["--notes", "--max-evictions"]);
 
 function fail(code: number, message: string): number {
   console.error(`error: ${message}`);
@@ -70,9 +88,17 @@ function usage(): string {
     "  --container <name>  default tdai-memory-core",
     "  --cmd integrity     read-only self-check (index vs full scan vs view)",
     "  --cmd fold          requires --log <path>",
-    "  --cmd apply         requires --plan <path>",
+    "  --cmd apply         --plan <path> optional; without it the plan is built first, in the",
+    "                      container, from the live corpus (that is the shape the runbook's",
+    "                      dry-run uses, and the only shape where --max-evictions can bind)",
     "  --cmd rollback      requires --run <run_id>; optional --records id1,id2",
     "  --dry-run           passed through where the wrapped command understands it",
+    "  --notes <text>      passed through to apply (stored on the run row)",
+    "  --max-evictions <n> passed through to plan/apply (cap on demotions per plan)",
+    "  --allow-mass-eviction  passed through to apply (write a plan that moves >30% of the corpus)",
+    "",
+    "Exit codes: 0 ok, 2 usage or missing prerequisite, otherwise the wrapped command's own code",
+    "(fold: 3 = counters committed but the log was not archived, 5 = another fold holds the lock).",
     "",
     "Prerequisites inside the container: the database directory at " + CONTAINER_DB_DIR,
     "and this repository read-only at " + CONTAINER_REPO + ". Both are checked before running.",
@@ -123,7 +149,9 @@ function parse(argv: string[]): Parsed | number {
     return fail(EXIT_USAGE, `unknown --cmd ${cmd}\n\n${usage()}`);
   }
   if (cmd === "fold" && !values.get("--log")) return fail(EXIT_USAGE, "--cmd fold requires --log <path>");
-  if (cmd === "apply" && !values.get("--plan")) return fail(EXIT_USAGE, "--cmd apply requires --plan <path>");
+  // `apply` without `--plan` is a documented CLI mode: the plan is built first, from the live
+  // corpus. Requiring `--plan` here made the wrapper unusable for it, which mattered as soon as
+  // `--max-evictions` was passable — that cap only ever acts on a plan the planner builds.
   if (cmd === "rollback" && !values.get("--run")) return fail(EXIT_USAGE, "--cmd rollback requires --run <run_id>");
 
   return {
@@ -234,6 +262,25 @@ export function translateDb(
   return { ok: true, path, source: mountSource };
 }
 
+/**
+ * The exit code this wrapper should report for a finished `docker exec`.
+ *
+ * Extracted and exported so the rule can be asserted on any platform: the Windows-only drill
+ * proves it against a real container, but a drill is not a regression test, and a shim on
+ * PATH cannot be built on Windows because Node's spawn goes through CreateProcess, which does
+ * not consult PATHEXT.
+ *
+ * Forwarding rather than flattening is the whole point: `fold` distinguishes 3 (the counters
+ * were committed but the log was not archived — folding again would double-count) from 5
+ * (another fold holds the lock — nothing was read), and the scheduler, the runbook and this
+ * script's own header all treat them differently. A negative status means the spawn itself
+ * failed (docker not on PATH, killed) rather than the container reporting a code; the OS
+ * truncates a negative exit code to 255, which would read as an unrelated error.
+ */
+export function exitCodeFor(status: number): number {
+  return status >= 0 ? status : EXIT_FAILED;
+}
+
 function main(argv: string[]): number {
   const parsed = parse(argv);
   if (typeof parsed === "number") return parsed;
@@ -296,19 +343,14 @@ function main(argv: string[]): number {
         rehosted.get("--log") as string,
       );
       break;
-    case "apply":
-      args.push(
-        "node",
-        "--import",
-        "tsx",
-        `${CONTAINER_REPO}/src/cli.ts`,
-        "apply",
-        "--db",
-        dbInContainer,
-        "--plan",
-        rehosted.get("--plan") as string,
-      );
+    case "apply": {
+      args.push("node", "--import", "tsx", `${CONTAINER_REPO}/src/cli.ts`, "apply", "--db", dbInContainer);
+      // Absent is a mode, not an omission: the CLI plans first, inside the container, against
+      // the live corpus. Emitting `--plan undefined` here was the other way to break it.
+      const planInContainer = rehosted.get("--plan");
+      if (planInContainer) args.push("--plan", planInContainer);
       break;
+    }
     case "rollback": {
       const runId = parsed.values.get("--run") as string;
       args.push("node", `${CONTAINER_REPO}/scripts/rollback-forgetting.mjs`, runId, dbInContainer);
@@ -323,7 +365,7 @@ function main(argv: string[]): number {
 
   console.log(`docker exec ${parsed.container} ${args.join(" ")}`);
   const result = docker(["exec", parsed.container, ...args], true);
-  return result.status === 0 ? EXIT_OK : EXIT_FAILED;
+  return exitCodeFor(result.status);
 }
 
 // Only run when invoked as a script. The pure translation rule is exported so a test can

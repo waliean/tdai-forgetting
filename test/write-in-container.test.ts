@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import { translateDb } from "../scripts/write-in-container.ts";
+import { exitCodeFor, translateDb } from "../scripts/write-in-container.ts";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/write-in-container.ts", import.meta.url));
 
@@ -135,3 +135,134 @@ test("--out is a usage error: it names a path inside the container nobody can re
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(r.stderr, /unknown option --out/);
 });
+
+test("--allow-mass-eviction and --max-evictions are accepted instead of being unknown options", () => {
+  // The runbook recommends this wrapper for `apply`, and the mass-eviction refusal's own
+  // message says "Re-run with --allow-mass-eviction". Until 2026-11-23 the wrapper answered
+  // "unknown option --allow-mass-eviction", so the documented escape hatch from the 30% guard
+  // was unreachable through the recommended tool. Parse runs before any docker call, so
+  // reaching "database not found" is the evidence that both flags were accepted.
+  const dir = mountDir();
+  try {
+    const r = run([
+      "--cmd",
+      "apply",
+      "--db",
+      join(dir.path, "vectors.db"),
+      "--plan",
+      join(dir.path, "plan.json"),
+      "--allow-mass-eviction",
+      "--max-evictions",
+      "50",
+    ]);
+    assert.doesNotMatch(r.stderr, /unknown option/, r.stderr);
+    assert.match(r.stderr, /database not found/, r.stderr);
+  } finally {
+    dir.cleanup();
+  }
+});
+
+test("apply without --plan is accepted: the plan is built first, in the container", () => {
+  // The runbook's dry-run is exactly this shape (no plan file). The wrapper used to refuse it
+  // with "--cmd apply requires --plan", which also made --max-evictions unreachable: the cap
+  // only acts on a plan the planner builds, and the CLI now rejects the cap together with
+  // --plan. A flag the wrapper accepts but can never pass usefully is worse than no flag.
+  const r = run(["--cmd", "apply", "--db", join(tmpdir(), "definitely-absent", "vectors.db"), "--dry-run"]);
+  assert.doesNotMatch(r.stderr, /requires --plan/, r.stderr);
+  assert.match(r.stderr, /database not found/, r.stderr);
+});
+
+test("--max-evictions travels with an apply that has no --plan", () => {
+  const r = run([
+    "--cmd",
+    "apply",
+    "--db",
+    join(tmpdir(), "definitely-absent", "vectors.db"),
+    "--max-evictions",
+    "50",
+  ]);
+  assert.doesNotMatch(r.stderr, /unknown option/, r.stderr);
+  assert.doesNotMatch(r.stderr, /requires --plan/, r.stderr);
+  assert.match(r.stderr, /database not found/, r.stderr);
+});
+
+test("a negative status is a plain failure, not a truncated 255", () => {
+  // A negative status means spawn itself failed (docker missing, killed). Assigning it to
+  // process.exitCode truncates to 255 on POSIX and to an unrelated code on Windows, so the
+  // caller would see an error that has nothing to do with what happened.
+  assert.equal(exitCodeFor(0), 0);
+  assert.equal(exitCodeFor(3), 3, "3 = counters committed, log not archived; must survive");
+  assert.equal(exitCodeFor(5), 5, "5 = another fold holds the lock; must survive");
+  assert.equal(exitCodeFor(1), 1);
+  assert.equal(exitCodeFor(-1), 1);
+  assert.equal(exitCodeFor(-2), 1);
+});
+
+test(
+  "the wrapped command's exit code is forwarded, not flattened to 1",
+  // A fake `docker` on PATH is the only way to reach the forwarding line without a container.
+  // POSIX only: Node's spawn resolves `docker` through CreateProcess on Windows, which does not
+  // consult PATHEXT, so a `docker.cmd` shim there is never executed — the test would pass by
+  // not running. The Windows path is covered by the drill in .agents/run/ledger-6.md instead
+  // (real container, exit 3 and exit 5 both observed), which is a weaker claim and is recorded
+  // as such.
+  { skip: process.platform === "win32" ? "needs a POSIX shell to shim `docker`" : false },
+  () => {
+    // `fold` has three distinct non-zero codes and the scheduler tells them apart: 3 means the
+    // counters were committed but the log was not archived (do NOT fold again), 5 means another
+    // fold holds the lock (nothing was read). Returning 1 for both made the runbook's table —
+    // and schedule-fold.ps1's comment — describe codes the tool never emitted.
+    const shim = mkdtempSync(join(tmpdir(), "wic-shim-"));
+    const mount = mountDir();
+    try {
+      writeFileSync(join(mount.path, "vectors.db"), "");
+      writeFileSync(join(mount.path, "recall-access.jsonl"), "");
+      // Answer the two probes the wrapper makes (inspect for State.Running and for the mount),
+      // then return the code under test from the `docker exec` that runs the wrapped command.
+      writeFileSync(
+        join(shim, "docker"),
+        [
+          "#!/bin/sh",
+          'case "$1" in',
+          '  inspect)',
+          '    case "$*" in',
+          "      *State.Running*) echo true ;;",
+          '      *) printf \'/data/tdai-memory=%s\\n\' "$WIC_MOUNT" ;;',
+          "    esac",
+          "    exit 0 ;;",
+          '  exec) exit "$WIC_CODE" ;;',
+          "esac",
+          "exit 0",
+        ].join("\n") + "\n",
+        { mode: 0o755 },
+      );
+      for (const code of [3, 5]) {
+        const r = spawnSync(
+          process.execPath,
+          [
+            SCRIPT,
+            "--cmd",
+            "fold",
+            "--db",
+            join(mount.path, "vectors.db"),
+            "--log",
+            join(mount.path, "recall-access.jsonl"),
+          ],
+          {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              PATH: `${shim}:${process.env.PATH ?? ""}`,
+              WIC_MOUNT: mount.path,
+              WIC_CODE: String(code),
+            },
+          },
+        );
+        assert.equal(r.status, code, `expected ${code} to come back through the wrapper\n${r.stdout}${r.stderr}`);
+      }
+    } finally {
+      mount.cleanup();
+      rmSync(shim, { recursive: true, force: true });
+    }
+  },
+);
