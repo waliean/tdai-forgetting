@@ -25,11 +25,12 @@
  */
 
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 
 import { loadRecords } from "../src/adapters/tdai-sqlite.ts";
 import { applyPins } from "../src/pin.ts";
 import { DEFAULT_EVICTION } from "../src/planner.ts";
-import { trackingCoverage } from "../src/scoring.ts";
+import { DEFAULT_DECAY, hasAccessSignal, trackingCoverage } from "../src/scoring.ts";
 
 type Status = "OK" | "WARN" | "FAIL" | "SKIP";
 
@@ -67,6 +68,14 @@ interface HealthOptions {
   apiKey: string;
   /** Minimum cosine for a sampled vector to count as "made by this model". */
   minCosine: number;
+  /**
+   * The recall access log, or null when the caller did not name one.
+   *
+   * The log lives beside the database but is not part of it, so it cannot be found from
+   * `--db` alone. Without this the health check cannot say the one thing that explains a
+   * closed gate: the evidence exists on disk and has not been folded into the counters.
+   */
+  logPath: string | null;
 }
 
 function parseArgs(argv: string[]): HealthOptions {
@@ -79,6 +88,7 @@ function parseArgs(argv: string[]): HealthOptions {
     dimensions: null,
     apiKey: "ollama",
     minCosine: 0.9,
+    logPath: null,
   };
   const take = (i: number): string => argv[i + 1] ?? "";
   for (let i = 0; i < argv.length; i++) {
@@ -116,6 +126,10 @@ function parseArgs(argv: string[]): HealthOptions {
         break;
       case "--min-cosine":
         opts.minCosine = Number(inline ?? take(i));
+        if (inline === null) i++;
+        break;
+      case "--log":
+        opts.logPath = inline ?? take(i);
         if (inline === null) i++;
         break;
       default:
@@ -387,6 +401,36 @@ async function verifyVectorContent(
   };
 }
 
+/**
+ * How much evidence is sitting in the access log, unfolded.
+ *
+ * Reads the file rather than the database, because the whole point is the gap between the
+ * two: the log grows on every search and only a `fold` moves it into `access_count`. Returns
+ * `null` when the file cannot be read, which the caller reports as SKIP rather than as a
+ * clean bill of health — "I could not look" and "there is nothing there" are different.
+ */
+function readPendingLog(logPath: string): { lines: number; recordIds: string[] } | null {
+  let raw: string;
+  try {
+    raw = readFileSync(logPath, "utf8");
+  } catch {
+    return null;
+  }
+  const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+  const ids = new Set<string>();
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as { hits?: string[] };
+      for (const id of parsed.hits ?? []) ids.add(id);
+    } catch {
+      // A torn final line is expected when the process died mid-append, and a line this
+      // check cannot parse is one `fold` would skip too. Counting it as a line but not as
+      // a record keeps the two numbers honest about different things.
+    }
+  }
+  return { lines: lines.length, recordIds: [...ids] };
+}
+
 async function main(): Promise<void> {
   let opts: HealthOptions;
   try {
@@ -397,7 +441,10 @@ async function main(): Promise<void> {
   }
   const dbPath = opts.dbPath;
   if (!dbPath) {
-    process.stderr.write("usage: node scripts/healthcheck.ts --db <path> [--verify-vectors --base-url <url> --model <name>]\n");
+    process.stderr.write(
+      "usage: node scripts/healthcheck.ts --db <path> [--log <access log>] " +
+        "[--verify-vectors --base-url <url> --model <name>]\n",
+    );
     process.exit(2);
   }
 
@@ -432,16 +479,113 @@ async function main(): Promise<void> {
 
     // 1. Coverage: the share of records carrying any access evidence. Below the gate the
     //    decay term is inert, which is a legitimate cold start — but only for a while.
+    //
+    //    This used to be SKIPped until three apply runs existed, on the theory that coverage
+    //    is only meaningful as a trend. That was wrong and it hid the whole problem: on
+    //    2026-11-23 production reported `coverage 0.2% SKIP` with a single historical run,
+    //    while that same 0.2% was the reason the planner could not evict anything. A trend
+    //    needs history; the current value does not.
+    //
+    //    The status stays OK even when the gate is shut, and that is deliberate: a corpus
+    //    nobody has searched yet has 0% coverage and is not broken. Making this a WARN would
+    //    fire on every fresh deployment and teach operators to ignore the line. What IS a
+    //    fault is having the evidence on disk and not folded into the counters, and that is
+    //    `pendingAccessLog` below — one WARN naming one fixable cause beats two that overlap.
     const coverage = trackingCoverage(records);
+    const gateOpen = coverage >= DEFAULT_DECAY.minTrackingCoverage;
     checks.push({
       name: "coverage",
-      status: runs.length < 3 ? "SKIP" : coverage < 0.1 ? "WARN" : "OK",
+      status: "OK",
       value: `${(coverage * 100).toFixed(1)}%`,
       detail:
-        runs.length < 3
-          ? `only ${runs.length} run(s) recorded; need 3 before judging a trend`
-          : `threshold 10%; below it the decay gate stays shut`,
+        `threshold ${(DEFAULT_DECAY.minTrackingCoverage * 100).toFixed(0)}%; ` +
+        (gateOpen
+          ? "the decay gate is open"
+          : "gate SHUT — eviction scores ignore age, so the floor sits at importance alone"),
     });
+
+    // 1b. Gate headroom: the distance to the line, in records rather than percent.
+    //
+    //     A percentage answers "is the gate open"; it does not answer "for how much longer".
+    //     On 2026-11-23 production sat at 2 tracked of 927 — "0.2%" reads as nowhere near,
+    //     when folding the outstanding log would put it at 10.2% and open the gate. The
+    //     number that decides a fold-or-not decision is the count, not the ratio.
+    //
+    //     Also OK by design: with the full-corpus gate kept (the decision in
+    //     docs/guides/衰减与淘汰的门-2026-11-23.md) an inert policy on a cold corpus is the
+    //     intended behaviour. The line exists so the state is visible, not so it pages anyone.
+    const trackedCount = records.filter(hasAccessSignal).length;
+    const opensAt = Math.ceil(DEFAULT_DECAY.minTrackingCoverage * records.length);
+    const closesAt =
+      DEFAULT_DECAY.minTrackingCoverage > 0 ? Math.floor(trackedCount / DEFAULT_DECAY.minTrackingCoverage) : null;
+    // The value column carries whichever number is actionable from where the gate is now:
+    // while shut, how many more tracked records it takes to open; while open, how many more
+    // records the corpus can absorb before it shuts again. Reporting both at once would make
+    // the column read "0 left" on a corpus that is 91 records from flipping.
+    checks.push({
+      name: "gateHeadroom",
+      status: "OK",
+      value:
+        records.length === 0
+          ? "n/a"
+          : gateOpen
+            ? closesAt === null
+              ? "n/a"
+              : `${Math.max(0, closesAt - records.length)} left`
+            : `needs ${Math.max(0, opensAt - trackedCount)}`,
+      detail:
+        records.length === 0
+          ? "no records"
+          : gateOpen
+            ? `${trackedCount} tracked / ${records.length}; the gate re-closes once the corpus passes ${closesAt} record(s)`
+            : `${trackedCount} tracked / ${records.length}; ${Math.max(0, opensAt - trackedCount)} more tracked record(s) would open it`,
+    });
+
+    // 1c. Pending access log: evidence that exists on disk and has not reached the counters.
+    //
+    //     This is the check that names the actual production state: the log grows, nothing
+    //     folds it, so `coverage` stays flat no matter how many searches happen. Optional
+    //     because the log is not part of the database and cannot be found from `--db` alone;
+    //     the line is printed either way so a missing line never has to be interpreted.
+    if (!opts.logPath) {
+      checks.push({
+        name: "pendingAccessLog",
+        status: "SKIP",
+        value: "n/a",
+        detail: "not requested (--log <path>)",
+      });
+    } else {
+      const pending = readPendingLog(opts.logPath);
+      if (!pending) {
+        checks.push({
+          name: "pendingAccessLog",
+          status: "SKIP",
+          value: "n/a",
+          detail: `no readable access log at ${opts.logPath}`,
+        });
+      } else if (pending.lines === 0) {
+        checks.push({
+          name: "pendingAccessLog",
+          status: "OK",
+          value: "0 lines",
+          detail: "the log is empty; nothing is waiting for a fold",
+        });
+      } else {
+        const tracked = new Set(records.filter(hasAccessSignal).map((r) => r.record_id));
+        const known = new Set(records.map((r) => r.record_id));
+        const fresh = pending.recordIds.filter((id) => known.has(id) && !tracked.has(id)).length;
+        const after = records.length > 0 ? (tracked.size + fresh) / records.length : 0;
+        checks.push({
+          name: "pendingAccessLog",
+          status: "WARN",
+          value: `${pending.lines} lines`,
+          detail:
+            `${pending.recordIds.length} distinct record(s), ${fresh} of them still untracked; ` +
+            `folding would move coverage to ${(after * 100).toFixed(1)}% ` +
+            (after >= DEFAULT_DECAY.minTrackingCoverage ? "(gate would open)" : "(gate would stay shut)"),
+        });
+      }
+    }
 
     // 2. Eviction rate of the most recent run. One spike is a WARN; a third of the live
     //    corpus in one pass is a misconfigured threshold, not a busy week.

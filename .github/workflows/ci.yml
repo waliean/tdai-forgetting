@@ -25,6 +25,41 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  # The health check is the only thing that reports "the policy is silently doing nothing",
+  # and until now nothing ran it. `npm test` spawns it against fixtures, which covers the
+  # logic; this covers the other half — that the command still runs end to end, prints every
+  # check name, and picks the right exit code.
+  #
+  # Fixtures only: no production database exists here, and one never should.
+  healthcheck-smoke:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install
+      - name: Every check name is printed, and a waiting log is a WARN
+        run: |
+          node scripts/ci-healthcheck-fixture.ts /tmp/hc build
+          node scripts/healthcheck.ts --db /tmp/hc/vectors.db --log /tmp/hc/recall-access.jsonl \
+            | tee /tmp/hc/out.txt
+          for name in coverage gateHeadroom pendingAccessLog evictionRate pinIntact auditGaps \
+                      vectorCoverage vectorShape vectorContent; do
+            grep -q "$name" /tmp/hc/out.txt || { echo "missing check: $name"; exit 1; }
+          done
+          grep -q "pendingAccessLog.*WARN" /tmp/hc/out.txt \
+            || { echo "a waiting access log must be a WARN, not silence"; exit 1; }
+      - name: A FAIL makes the exit code non-zero, so a scheduler can read it
+        run: |
+          node scripts/ci-healthcheck-fixture.ts /tmp/hc break
+          set +e
+          node scripts/healthcheck.ts --db /tmp/hc/vectors.db --log /tmp/hc/recall-access.jsonl
+          status=$?
+          set -e
+          test "$status" -eq 1 || { echo "expected exit 1 on a FAIL, got $status"; exit 1; }
+
   # The synthetic benchmark is deterministic, so this catches a change that makes the
   # engine materially worse rather than merely different. It is a smoke gate, not a
   # quality gate: the thresholds below were set from the numbers in

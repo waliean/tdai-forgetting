@@ -10,6 +10,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
@@ -472,3 +475,111 @@ test("an unknown option is a usage error, not a silently different check", () =>
     db.cleanup();
   }
 });
+
+test("coverage is judged on the current value, not on how many runs exist", () => {
+  // The bug this pins: coverage was SKIPped until three apply runs existed, so a database
+  // whose gate was shut — the state that stops eviction dead — printed `SKIP` and said
+  // nothing. Found on production 2026-11-23 with a single historical run.
+  const db = seededDb();
+  try {
+    const r = run(db.path);
+    // The fixture's records carry no access evidence, so coverage is 0.0%.
+    assert.match(r.stdout, /coverage\s+0\.0%\s+OK/);
+    assert.match(r.stdout, /gate SHUT/);
+    assert.doesNotMatch(r.stdout, /need 3 before judging a trend/);
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("gateHeadroom says how many records are missing, not what percentage they are", () => {
+  const db = seededDb();
+  try {
+    const reader = new DatabaseSync(db.path, { readOnly: true });
+    const total = (reader.prepare("SELECT COUNT(*) AS c FROM l1_records").get() as unknown as { c: number }).c;
+    reader.close();
+
+    // Nothing is tracked, so opening the gate takes ceil(0.1 * total) records.
+    const r = run(db.path);
+    const expected = Math.ceil(0.1 * total);
+    assert.match(r.stdout, new RegExp(`gateHeadroom\\s+needs ${expected}\\b`));
+    assert.match(r.stdout, new RegExp(`0 tracked / ${total}`));
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("gateHeadroom flips to the closing count once the gate is open", () => {
+  const db = seededDb();
+  try {
+    const reader = new DatabaseSync(db.path, { readOnly: true });
+    const ids = (reader.prepare("SELECT record_id FROM l1_records").all() as unknown as Array<{ record_id: string }>)
+      .map((r) => r.record_id);
+    reader.close();
+    // Every record tracked => coverage 1.0, gate open, and the headroom is the corpus growth
+    // that would push coverage back under the line: total*1.0/0.1 - total = 9*total records.
+    const writer = new DatabaseSync(db.path);
+    try {
+      writer.prepare("UPDATE l1_records SET access_count = 1, last_access_time = '2026-11-20T00:00:00.000Z'").run();
+    } finally {
+      writer.close();
+    }
+    const r = run(db.path);
+    assert.match(r.stdout, /coverage\s+100\.0%\s+OK/);
+    assert.match(r.stdout, /the decay gate is open/);
+    assert.match(r.stdout, new RegExp(`gateHeadroom\\s+${ids.length * 9} left`));  } finally {
+    db.cleanup();
+  }
+});
+
+test("pendingAccessLog is printed even when no log was named", () => {
+  const db = seededDb();
+  try {
+    const r = run(db.path);
+    assert.match(r.stdout, /pendingAccessLog\s+n\/a\s+SKIP\s+not requested \(--log/);
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("a waiting access log becomes a WARN that says how much folding would move coverage", () => {
+  // The production state on 2026-11-23: the log had grown for two weeks, nothing folded it,
+  // and the only check that could have said so was not looking at the file at all.
+  const db = seededDb();
+  const logDir = mkdtempSync(join(tmpdir(), "tdai-log-"));
+  try {
+    const reader = new DatabaseSync(db.path, { readOnly: true });
+    const ids = (reader.prepare("SELECT record_id FROM l1_records").all() as unknown as Array<{ record_id: string }>)
+      .map((r) => r.record_id);
+    reader.close();
+    const logPath = join(logDir, "recall-access.jsonl");
+    const lines = ids.map((id) => JSON.stringify({ at: "2026-11-22T00:00:00.000Z", hits: [id] }));
+    writeFileSync(logPath, lines.join("\n") + "\n", "utf8");
+
+    const r = run(db.path, ["--log", logPath]);
+    assert.match(r.stdout, new RegExp(`pendingAccessLog\\s+${ids.length} lines\\s+WARN`));
+    assert.match(r.stdout, /folding would move coverage to 100\.0% \(gate would open\)/);
+  } finally {
+    db.cleanup();
+    rmSync(logDir, { recursive: true, force: true });
+  }
+});
+
+test("an empty access log is OK, and an unreadable one is SKIP rather than a clean bill", () => {
+  const db = seededDb();
+  const logDir = mkdtempSync(join(tmpdir(), "tdai-log-"));
+  try {
+    const logPath = join(logDir, "recall-access.jsonl");
+    writeFileSync(logPath, "", "utf8");
+    const empty = run(db.path, ["--log", logPath]);
+    assert.match(empty.stdout, /pendingAccessLog\s+0 lines\s+OK/);
+
+    // "I could not look" and "there is nothing there" must not print the same way.
+    const missing = run(db.path, ["--log", join(logDir, "absent.jsonl")]);
+    assert.match(missing.stdout, /pendingAccessLog\s+n\/a\s+SKIP\s+no readable access log/);
+  } finally {
+    db.cleanup();
+    rmSync(logDir, { recursive: true, force: true });
+  }
+});
+
