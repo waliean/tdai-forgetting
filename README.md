@@ -10,9 +10,9 @@
 
 改动落在三处：存储 schema（加列）、检索排序（改打分）、清理策略（新增）。三处都有回滚成本，而 tdai 上游把"基于策略的批量遗忘"明确列为 out of scope。所以先进独立仓库，出补丁、跑数据、拿对照结果，再决定回灌。
 
-代码不复制 upstream，只做两件事：一是给出可以合并进去的补丁（`patches/`，可用的是 0101–0104），二是把补丁里那个纯函数原样放在 `src/l1-decay.ts`（访问日志模块同理放在 `src/recall.ts`，0104 里带的是这两份的逐一对应副本），跑测试的就是将来上线的那个文件。
+代码不复制 upstream，只做两件事：一是给出可以合并进去的补丁（`patches/`，可用的是 **0101–0106**），二是把补丁里那个纯函数原样放在 `src/l1-decay.ts`（访问日志模块同理放在 `src/recall.ts`，0104 里带的是这两份的逐一对应副本），跑测试的就是将来上线的那个文件。
 
-补丁的验证基线要写清楚：旧的 0001–0004 四份补丁在本地检出 `5299c00` 上依次 `git apply` 成功、`build:plugin` 通过、容器内冒烟通过。但那份树已经不是上游现状——在新的上游基线 `084bed45` 上逐份 `git apply --check`，只有纯新增的 0002 能过，0001/0003/0004 全部失败（上游把 `store/sqlite.ts` 重构成了 `store/sqlite/` 目录）。按新布局的重做由画布 `patch-rebase`（R0–R3）承接，本文所有"已验证"都指旧基线。基线的选定依据见 [基线锁定](docs/design/基线锁定-2026-10-27.md)。
+补丁的验证基线要写清楚：旧的 0001–0004 四份补丁在本地检出 `5299c00` 上依次 `git apply` 成功、`build:plugin` 通过、容器内冒烟通过。但那份树已经不是上游现状——在新的上游基线 `084bed45` 上逐份 `git apply --check`，只有纯新增的 0002 能过，0001/0003/0004 全部失败（上游把 `store/sqlite.ts` 重构成了 `store/sqlite/` 目录）。按新布局重做的六份（0101–0106）已在 `084bed45` 上依序 `git apply` 全部通过，**并已构建成 `agentmemory/memory-core:forgetting` 部署到生产**（2026-11-07）。基线的选定依据见 [基线锁定](docs/design/基线锁定-2026-10-27.md)，部署与验证的现场记录见 [生产切换](docs/experiments/生产切换-2026-11-07.md)。
 
 补丁验证过程里发现了一个真缺陷：归档只改 `l1_records.state`，`l1_fts` 里的行还在，所以记录归档后仍能被召回。视图挡不住——两条检索路径根本不读视图。修法与实测见 [补丁落地验证](docs/design/补丁落地验证-2026-10-26.md)。
 
@@ -24,7 +24,7 @@
 git clone https://github.com/<owner>/tdai-forgetting
 cd tdai-forgetting
 npm install
-npm test                      # 147 个测试，Node 内置 test runner
+npm test                      # 285 个测试，Node 内置 test runner
 ```
 
 对着你自己的 tdai 数据库跑（只读，不会写任何东西）：
@@ -144,25 +144,30 @@ state: active | archived | retired | deleted
 ```
 src/                 遗忘引擎（打分 / pin / 冗余 / 计划 / 落库 / 访问日志 / 覆盖率观测）
 src/l1-decay.ts      原样放进 MemoryCore 的纯函数，测试的就是上线的这份
-patches/             回灌 upstream 的补丁：0101–0103 按新布局重做（叠在 084bed45 上），0104 是访问追踪接线；旧的 0001–0004 留在原处只作历史证据
+patches/             回灌 upstream 的补丁：0101–0103 按新布局重做（叠在 084bed45 上），0104 是访问追踪接线，0105 是失效过滤，0106 补上 invalid_at 列（0105 的 index 依赖它却没有创建者）；旧的 0001–0004 留在原处只作历史证据
 bench/               对照实验（合成语料、真实快照、受控过期语料）
-test/                147 个测试，node --test
+test/                285 个测试，node --test
+scripts/             运维工具：体检 / 重嵌入 / 回退 / 容器内写库 / 容器重建
 docs/research/       业界遗忘机制调研
 docs/design/         缺口诊断与方案设计
 docs/experiments/    实测报告
+docs/guides/         运维手册（生产回退 / 体检判据 / 打开衰减 / 不停服改库）
 docs/status/         各阶段收口与交接记录
 ```
 
 ## 边界与已知问题
 
-- **补丁的目标树已不是上游现状。** 0001/0003/0004 在基线 `084bed45` 上 `git apply --check` 全部失败，只有纯新增的 0002 能应用；本地检出 `5299c00` 落后 47 个提交，上游已把 `store/sqlite.ts` 重构成 `store/sqlite/` 目录。**没有任何补丁能上生产**：补丁只在旧基线上验证通过，按新布局的重做由画布 `patch-rebase`（R0–R3）承接；基线已锁定（`084bed45`，与生产镜像逐字节相同），证据见 [基线锁定](docs/design/基线锁定-2026-10-27.md)。
+- **~~补丁的目标树已不是上游现状~~——已按新布局重做并部署（2026-11-07）。** 0001/0003/0004 在基线 `084bed45` 上 `git apply --check` 全部失败，只有纯新增的 0002 能应用；本地检出 `5299c00` 落后 47 个提交，上游已把 `store/sqlite.ts` 重构成 `store/sqlite/` 目录。按新布局重做的 0101–0106 已在 `084bed45` 上依序应用并构建成 `agentmemory/memory-core:forgetting`，**现在就是生产在跑的镜像**。基线与证据见 [基线锁定](docs/design/基线锁定-2026-10-27.md)、[生产切换](docs/experiments/生产切换-2026-11-07.md)。
 
   版本号不能用来判断代码代数：`v2.0.0` / `v2.0.0-beta.1` / `v2.0.1*` 的 `package.json` 写 `2.0.0-beta.1` 且有文件 `store/sqlite.ts`；`v2.0.2` / `v2.0.2-beta.1..3` / `v2.0.3-beta.1` **全写 `1.0.2-beta.1`** 且是目录 `store/sqlite/`。生产镜像（`5b6b71fe`，`1.0.2-beta.1`）是更新的重构后代。只看文件布局。
-- **0003 是死代码。** 补丁进了镜像，但 `v2-router.ts`（`:1210`）/ `tdai-core.ts`（`:439`）调 `executeMemorySearch` 时都不传 `decay`，而 `memory-search.ts` 的重排只在 `if (decay)` 里跑；A4 容器日志里 `[decay]` 命中 **0 次**（那份日志已随容器删除，这条只能当当时的观察记录）。衰减从未被执行过——四层机制里"检索排序"那一层目前在真实容器里等于不存在。接线是 R3 的事。**可复算的代码依据与行号见[补丁落地验证](docs/design/补丁落地验证-2026-10-26.md) 8.10 末段。**
+- **生产镜像只有本机这一份。** `memory-core:forgetting` 不在任何 registry（实测两个源都 `manifest unknown`），可重现性没问题（`patches/` + `084bed45` 能逐字节重建，实测 tree SHA 与镜像 `/app/src` 的 324 个文件全都一致），但 `docker image prune -a` 会把它删掉。删了就要重建（约 13 分钟）+ 重嵌入（约 20 分钟）。要留副本用 `docker save`。
+- **~~衰减接线已通，但开关默认关闭~~——已于 2026-11-08 在生产打开并验证。** 0103 修好了调用链（`v2-router.ts` 的 `deps.getDecaySettings?.()` → `recallDecaySettings()`），0101–0106 随新镜像上线；`memory.recall.decay` 六项现已在生产 yaml 与 `start-memory-core.sh` 两处写入（`enabled: true` + 出货默认值），证据经 `fold` 折进库，**生产日志出现 `[decay] candidates=2, coverage=100%, decay=on`，同一 query 分数从 0.0328 变成 0.0431**；关回 `false` 重启后逐位回到原值，再开又是新值。步骤与回退见[打开衰减](docs/guides/打开衰减-2026-11-08.md)。
+  **一个容易误解的点**：门的判据是**单次查询的候选窗口**覆盖率（`trackingCoverageOf(results)`），不是全库覆盖率。生产全库只有 0.23% 有证据，衰减照样是 ON——因为那条 query 命中的 2 条都有证据。所以"全库爬到 10%"从来不是打开衰减的前提。
+- **容器持库时宿主机就地 UPDATE 不只是写坏索引，会让两侧看到不同的数据库。** 2026-11-08 复测：宿主机侧 `integrity_check` / `quick_check` 都 `ok`、`indexed` 与 `full scan` 都是 `{"active":864,"archived":1}`；同一时刻容器侧是 `{"active":859}` 外加四条 `wrong # of entries in index` / `missing from index`，随后 `/v3/atomic/search` 返回 **500 `disk I/O error`**。**[补丁落地验证](docs/design/补丁落地验证-2026-10-26.md) 8.7 记的"静默写坏索引"只是较轻的一半。**
+  **现在的正确做法不是"停容器再改"，而是从容器内改**：`node scripts/write-in-container.ts --cmd fold|apply|rollback|integrity …`，零停机，gateway 全程持库。前提是容器挂上仓库（`pwsh -File scripts/recreate-memory-core.ps1 -RepoRoot …`，一次重启）。见[不停服改库](docs/guides/不停服改库-2026-11-08.md)。
 - **orphan warn 会随归档率刷屏。** 归档记录被向量路径命中时打一条 `[L1-search] record_id=… has vector but NO metadata (orphan)`：这是 0004 生效的直接证据（查视图查不到 → 走跳过分支），但量级取决于归档率，生产开这套补丁后会持续刷。建议降到 debug 或按 record_id 采样，代码没改。
-- **容器持库时宿主机就地 UPDATE 会静默写坏索引。** 症状是"归档没生效"而不是"数据库坏了"：`UPDATE` 返回 `changes:1`、按主键单查也对，但 `SELECT COUNT(*) FROM l1_recallable` 仍返回归档行，`integrity_check` 报 `row 696 missing from index idx_l1_state`，而 `quick_check` 报 ok。正确流程是**停容器 → 改库 → `PRAGMA wal_checkpoint(TRUNCATE)` → 起容器**，写完复查 `integrity_check` 与"索引 COUNT == 全表扫 COUNT"。见[补丁落地验证](docs/design/补丁落地验证-2026-10-26.md)第八节 8.7。
 - **容器内冒烟已做**（A4，通过 REV-001）。临时容器指向 `VACUUM INTO` 副本、换端口 8421、6.3 秒 healthy，`/v3/atomic/search` 返回 5 条，把排第一的记录归档后同一 query 仍 5 条且不含该 id（候选窗口回填到满），`docker logs` 里 error 级 0 条。证据与逐项数字在[补丁落地验证](docs/design/补丁落地验证-2026-10-26.md)第八节。
-- **回退演练只覆盖补丁树**。[回退演练指南](docs/guides/回退演练-2026-10-26.md) 记录了两遍副本上的完整回退：停容器 → 改库 → checkpoint → 起容器，从停容器到召回返回 **6.5 秒 / 13.9 秒**（验收线 300 秒，差异几乎全在容器起停），52 条归档记录全部恢复、同一 query 的召回逐条与归档前一致，"不改历史审计、不删列"也都实测过。回退逻辑是 `scripts/rollback-forgetting.mjs`（带指纹判定，不是文档里的 SQL 片段）。但演练用的是打过补丁的那棵树，生产在跑的是目录式 `store/sqlite/` 那一代代码——**这不等于"回退已验证"**，上线前需要同口径再演一次。
+- **回退已在新生产镜像上验过（2026-11-07）。** [回退演练指南](docs/guides/回退演练-2026-10-26.md) 记录了两遍副本上的完整回退（52 条归档记录全部恢复、召回复原、不改历史审计），但那次用的是打过补丁的树、生产仍在跑未打补丁镜像。此后换了新镜像，在生产容器上重做同样的往返：归档一条有向量的记录 → 重启 → 检索结果里消失；`rollback-forgetting.mjs --records` → 重启 → 重新出现。现场输出见 [生产切换](docs/experiments/生产切换-2026-11-07.md) 第四节。
 - **没有自动调度**。第一版故意只提供命令，不提供定时任务。阈值应该先被人工审几轮再自动化。
 - **访问追踪已接线，但只在补丁里，且默认开启。** append-only 日志 + 离线折叠在本仓库（`src/recall.ts`），接进 `executeMemorySearch` 的是 `patches/0104-l1-recall-telemetry.patch`（叠在 0101–0103 之上）。它把 `memory.recall.accessLog.enabled` 的默认值定为 `true`，等于给检索路径加一次同步追加写——实测约 +0.14ms（基线 1.02ms 的 13.6%），详见[访问追踪延迟](docs/experiments/访问追踪延迟-2026-10-26.md)。不想要这个开销就把 `enabled` 显式设为 `false`。
 - **只处理 L1**。L0 对话、L2 场景、L3 画像的淘汰策略不同，不在本次范围。
