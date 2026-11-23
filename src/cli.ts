@@ -33,6 +33,7 @@ import { buildForgettingPlan, DEFAULT_EVICTION, type ForgettingPlanReport } from
 import { applyPlan, auditRun, auditSummary, MassEvictionRefused, reasonKey, type AuditSummary } from "./applier.ts";
 import { foldAccessLog, type FoldResult } from "./recall.ts";
 import { withFoldLock } from "./fold-lock.ts";
+import { isSelfOrWritableSnapshot } from "./snapshot.ts";
 import { DEFAULT_DECAY } from "./scoring.ts";
 import { coverageClimb, coverageReport, type CoverageReport } from "./coverage.ts";
 import {
@@ -700,11 +701,6 @@ function renderFold(result: FoldResult, dbPath: string): string {
   if (isSelfOrWritableSnapshot(dbPath)) lines.push(FOLD_SNAPSHOT_WARNING);
   if (isRenameFailure(result)) lines.push(FOLD_OUTPUT_WARNING);
   return lines.join("\n") + "\n";
-}
-
-/** Warn when --db looks like a copy: the original snapshot name, or a path inside data/. */
-function isSelfOrWritableSnapshot(dbPath: string): boolean {
-  return /(^|[\\/])snapshot-[^\\/]*\.db$/i.test(dbPath) || /(^|[\\/])data[\\/]/i.test(dbPath);
 }
 
 /**

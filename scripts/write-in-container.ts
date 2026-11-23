@@ -281,6 +281,28 @@ export function exitCodeFor(status: number): number {
   return status >= 0 ? status : EXIT_FAILED;
 }
 
+/**
+ * Whether a pass-through file is allowed to be missing on disk.
+ *
+ * A missing `--plan` is a usage error: `apply` would have nothing to apply. A missing `--log`
+ * on `fold` is the opposite, and the asymmetry is the point. `foldAccessLog` returns early when
+ * the log is absent and the CLI exits 0 — "folding a missing log is a no-op" is the documented
+ * contract. On a scheduled deployment that is not an edge case, it is the normal state: the
+ * fold renames the log aside, and nothing recreates it until the next search arrives. Measured
+ * on production immediately after the first real fold (2026-11-23 21:53): the wrapper refused
+ * with "--log file not found" and exit 2, which the scheduler would have reported as a failure
+ * on most hourly ticks.
+ *
+ * The file still has to be *translatable*: a log outside the mounted directory cannot be copied
+ * in, and folding a different path than the one named is exactly the file-name bug `translateDb`
+ * exists to prevent. `translatable` is false in that case, so the refusal stands.
+ *
+ * Pure, so the asymmetry can be asserted without Docker.
+ */
+export function missingFileTolerated(flag: string, cmd: string, translatable: boolean): boolean {
+  return flag === "--log" && cmd === "fold" && translatable;
+}
+
 function main(argv: string[]): number {
   const parsed = parse(argv);
   if (typeof parsed === "number") return parsed;
@@ -304,12 +326,31 @@ function main(argv: string[]): number {
     const hostPath = parsed.values.get(flag);
     if (!hostPath) continue;
     const absolute = resolve(hostPath);
-    if (!existsSync(absolute)) return fail(EXIT_USAGE, `${flag} file not found: ${absolute}`);
+    const visible = translateUnder(absolute, translated.source);
+    // A missing `--plan` is a usage error: `apply` would have nothing to apply. A missing
+    // `--log` on `fold` is the opposite — `foldAccessLog` returns early and the CLI exits 0,
+    // documented as "folding a missing log is a no-op". It matters because the log is absent
+    // most of the time on a scheduled deployment: the fold renames it aside and nothing
+    // recreates it until the next search. Requiring it to exist turned "nothing to do" into
+    // exit 2 on most hourly ticks; measured on production right after the first real fold,
+    // 2026-11-23 21:53. The file still has to be *translatable*: a missing log outside the
+    // mounted directory cannot be copied in, and silently folding a different path would be
+    // the file-name bug this function exists to prevent.
+    const mayBeAbsent = missingFileTolerated(flag, parsed.cmd, visible !== null);
+    if (!existsSync(absolute) && !mayBeAbsent) {
+      return fail(
+        EXIT_USAGE,
+        visible === null
+          ? `${flag} file not found: ${absolute}\n` +
+            `  and it is not inside the directory the container mounts at ${CONTAINER_DB_DIR}, ` +
+            `so it cannot be brought in. Place it beside the database.`
+          : `${flag} file not found: ${absolute}`,
+      );
+    }
     // The access log normally lives beside the database on the same volume, so it is already
     // visible. Anything else has to be brought in: `docker exec` cannot add a mount, so the
     // file is copied. Copying (rather than refusing) keeps the wrapper usable from any
     // directory instead of demanding the operator place files in one specific spot.
-    const visible = translateUnder(absolute, translated.source);
     if (visible) {
       rehosted.set(flag, visible);
       continue;

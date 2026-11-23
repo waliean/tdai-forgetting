@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import { exitCodeFor, translateDb } from "../scripts/write-in-container.ts";
+import { exitCodeFor, missingFileTolerated, translateDb } from "../scripts/write-in-container.ts";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/write-in-container.ts", import.meta.url));
 
@@ -184,6 +184,22 @@ test("--max-evictions travels with an apply that has no --plan", () => {
   assert.doesNotMatch(r.stderr, /unknown option/, r.stderr);
   assert.doesNotMatch(r.stderr, /requires --plan/, r.stderr);
   assert.match(r.stderr, /database not found/, r.stderr);
+});
+
+test("a missing access log is tolerated on fold and nothing else", () => {
+  // The log is absent for most of a scheduled deployment's life: the fold renames it aside and
+  // nothing recreates it until the next search. `foldAccessLog` treats that as a no-op and exits
+  // 0, and the wrapper has to agree — it used to exit 2 with "--log file not found", which the
+  // hourly task would have logged as a failure. Measured on production right after the first
+  // real fold, 2026-11-23 21:53.
+  assert.equal(missingFileTolerated("--log", "fold", true), true);
+
+  // Everything else still has to exist. `apply --plan` with no plan has nothing to apply, and a
+  // log the container cannot see cannot be folded at all — folding a different path than the
+  // one named is the file-name bug `translateDb` exists to prevent.
+  assert.equal(missingFileTolerated("--plan", "apply", true), false);
+  assert.equal(missingFileTolerated("--log", "fold", false), false, "an untranslatable log is still a refusal");
+  assert.equal(missingFileTolerated("--log", "apply", true), false);
 });
 
 test("a negative status is a plain failure, not a truncated 255", () => {
