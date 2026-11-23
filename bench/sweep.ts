@@ -44,16 +44,23 @@ import { DEFAULT_EVICTION, buildForgettingPlan } from "../src/planner.ts";
 import type { MemoryRecord } from "../src/types.ts";
 
 /**
- * The six knobs under calibration. Order is the CSV column order.
+ * The knobs under calibration. Order is the CSV column order.
  *
  * The names are the same ones used in the config types, so a row can be pasted
  * into a bug report and read without a translation table.
+ *
+ * `blockSimilarity` and `blockCoverage` are here because `clusterThreshold` cannot
+ * reach long text at all: past `blockMinLength` the comparison switches to block
+ * coverage and stops reading `threshold`. Until they were in this grid, every
+ * record over 400 characters was governed by two numbers nobody had swept.
  */
 const GRID_KEYS = [
   "halfLifeDays",
   "floor",
   "minTrackingCoverage",
   "clusterThreshold",
+  "blockSimilarity",
+  "blockCoverage",
   "archiveThreshold",
   "retireThreshold",
   "retirePercentile",
@@ -73,6 +80,8 @@ const DEFAULTS: GridPoint = {
   floor: DEFAULT_DECAY.floor,
   minTrackingCoverage: DEFAULT_DECAY.minTrackingCoverage,
   clusterThreshold: DEFAULT_CLUSTER_OPTIONS.threshold,
+  blockSimilarity: DEFAULT_CLUSTER_OPTIONS.blockSimilarity,
+  blockCoverage: DEFAULT_CLUSTER_OPTIONS.blockCoverage,
   archiveThreshold: DEFAULT_EVICTION.archiveThreshold,
   retireThreshold: DEFAULT_EVICTION.retireThreshold,
   retirePercentile: DEFAULT_EVICTION.retirePercentile,
@@ -84,6 +93,8 @@ const PARAM_RULES: Record<ParamKey, (value: number) => string | null> = {
   floor: (v) => (v >= 0 && v <= 1 ? null : "must be in [0, 1]"),
   minTrackingCoverage: (v) => (v >= 0 && v <= 1 ? null : "must be in [0, 1]"),
   clusterThreshold: (v) => (v > 0 && v <= 1 ? null : "must be in (0, 1]"),
+  blockSimilarity: (v) => (v > 0 && v <= 1 ? null : "must be in (0, 1]"),
+  blockCoverage: (v) => (v > 0 && v <= 1 ? null : "must be in (0, 1]"),
   archiveThreshold: (v) => (v >= 0 && v <= 1 ? null : "must be in [0, 1]"),
   retireThreshold: (v) => (v >= 0 && v <= 1 ? null : "must be in [0, 1]"),
   retirePercentile: (v) => (v >= 0 && v < 1 ? null : "must be in [0, 1)"),
@@ -150,7 +161,12 @@ function evaluatePoint(
     floor: point.floor,
     minTrackingCoverage: point.minTrackingCoverage,
   };
-  const cluster = { ...DEFAULT_CLUSTER_OPTIONS, threshold: point.clusterThreshold };
+  const cluster = {
+    ...DEFAULT_CLUSTER_OPTIONS,
+    threshold: point.clusterThreshold,
+    blockSimilarity: point.blockSimilarity,
+    blockCoverage: point.blockCoverage,
+  };
   const eviction = {
     ...DEFAULT_EVICTION,
     archiveThreshold: point.archiveThreshold,

@@ -66,6 +66,8 @@ const EXPECTED_HEADER = [
   "floor",
   "minTrackingCoverage",
   "clusterThreshold",
+  "blockSimilarity",
+  "blockCoverage",
   "archiveThreshold",
   "retireThreshold",
   "retirePercentile",
@@ -75,6 +77,13 @@ const EXPECTED_HEADER = [
   "dupShare",
   "evictedShare",
 ];
+
+/** Column index by name, so adding a grid key does not silently shift every assertion. */
+function column(header: string[], name: string): number {
+  const index = header.indexOf(name);
+  assert.notEqual(index, -1, `CSV header is missing ${name}`);
+  return index;
+}
 
 test("the default point writes the header plus one row carrying the shipped defaults", () => {
   withTmp((dir) => {
@@ -86,9 +95,11 @@ test("the default point writes the header plus one row carrying the shipped defa
     assert.equal(rows.length, 1, "no --grid means exactly one combination");
     // Read from DEFAULT_DECAY / DEFAULT_CLUSTER_OPTIONS / DEFAULT_EVICTION, not typed
     // into the sweep: D4 revises a default, and a stale copy here would keep
-    // calibrating a value the system no longer uses.
-    assert.deepEqual(rows[0].slice(0, 7), ["10", "0.2", "0.1", "0.7", "0.45", "0.25", "0.1"]);
-    assert.equal(rows[0][7], "true", "synthetic corpus carries access history, so the gate opens");
+    // calibrating a value the system no longer uses. This is the one place a positional
+    // comparison is correct, because EXPECTED_HEADER is asserted above: the nine grid
+    // columns are pinned by name there, so their positions cannot drift unnoticed.
+    assert.deepEqual(rows[0].slice(0, 9), ["10", "0.2", "0.1", "0.7", "0.8", "0.8", "0.45", "0.25", "0.1"]);
+    assert.equal(rows[0][column(header, "decayActive")], "true", "synthetic corpus carries access history, so the gate opens");
   });
 });
 
@@ -97,12 +108,16 @@ test("two --grid flags expand to their Cartesian product", () => {
     const { status, csv } = sweepInto(dir, ["--grid", "halfLifeDays=7,14,30", "--grid", "floor=0.2,0.3"]);
     assert.equal(status, 0);
 
-    const { rows } = parseCsv(csv);
+    const { header, rows } = parseCsv(csv);
+    const halfLifeCol = column(header, "halfLifeDays");
+    const floorCol = column(header, "floor");
     assert.equal(rows.length, 6, "3 half-lives x 2 floors");
-    // Cartesian order: the first flag varies slowest.
-    assert.deepEqual(rows[0].slice(0, 2), ["7", "0.2"]);
-    assert.deepEqual(rows[1].slice(0, 2), ["7", "0.3"]);
-    assert.deepEqual(rows[5].slice(0, 2), ["30", "0.3"]);
+    // Cartesian order: the first flag varies slowest. Columns are looked up by name for
+    // the same reason as everywhere else in this file: a new grid key shifts every
+    // position, and a positional assertion would keep passing against the wrong column.
+    assert.deepEqual([rows[0][halfLifeCol], rows[0][floorCol]], ["7", "0.2"]);
+    assert.deepEqual([rows[1][halfLifeCol], rows[1][floorCol]], ["7", "0.3"]);
+    assert.deepEqual([rows[5][halfLifeCol], rows[5][floorCol]], ["30", "0.3"]);
   });
 });
 
@@ -114,7 +129,7 @@ test("a value outside its domain is skipped with a reason, and the exit code sta
 
     const { rows } = parseCsv(csv);
     assert.equal(rows.length, 1, "the legal point is still written");
-    assert.equal(rows[0][1], "0.3");
+    assert.equal(rows[0][column(parseCsv(csv).header, "floor")], "0.3");
   });
 });
 
@@ -145,7 +160,8 @@ test("the default point reproduces run-bench's forgetting row", () => {
   // sweep row and the published benchmark describe the same measurement. If this
   // fails, the two drivers have drifted and no historical number is comparable.
   withTmp((dir) => {
-    const { rows } = parseCsv(sweepInto(dir, []).csv);
+    const parsed = parseCsv(sweepInto(dir, []).csv);
+    const { header, rows } = parsed;
     assert.equal(rows.length, 1);
 
     const bench = spawnSync(process.execPath, [BENCH, "--queries", "24", "--k", "10", "--no-embeddings"], {
@@ -166,11 +182,25 @@ test("the default point reproduces run-bench's forgetting row", () => {
         `${label}: sweep ${actual} vs run-bench ${expected.toFixed(3)}`,
       );
     };
-    // Column offsets follow EXPECTED_HEADER: the six grid params, retirePercentile, then
-    // decayActive, then the metrics.
-    close(rows[0][8], benchPrecision, "precisionAtK");
-    close(rows[0][9], benchPinRecall, "pinRecall");
-    close(rows[0][10], benchDupShare, "dupShare");
+    // Looked up by name: a new grid key must not silently shift every metric
+    // assertion onto its neighbour's column, which would keep passing.
+    close(rows[0][column(header, "precisionAtK")], benchPrecision, "precisionAtK");
+    close(rows[0][column(header, "pinRecall")], benchPinRecall, "pinRecall");
+    close(rows[0][column(header, "dupShare")], benchDupShare, "dupShare");
+  });
+});
+
+test("the block-level thresholds reach the cluster options, not just the CSV", () => {
+  // The reason these two joined the grid: past blockMinLength the comparison stops
+  // reading clusterThreshold, so before this they were the only knobs governing every
+  // long record and nothing swept them. If a row's values never reached
+  // findRedundancyClusters, sweeping them would print the same evictedShare forever
+  // and look like a finding. 0.2 is below the level where unrelated blocks start
+  // matching, so it over-merges (measured: 0.9750 vs 0.5500 at the shipped 0.8).
+  withTmp((dir) => {
+    const loose = parseCsv(sweepInto(dir, ["--corpus", "longtext", "--grid", "blockSimilarity=0.2,0.8"]).csv);
+    const values = loose.rows.map((row) => Number(row[column(loose.header, "evictedShare")]));
+    assert.notEqual(values[0], values[1], `blockSimilarity 0.2 vs 0.8 changed nothing: ${values.join(", ")}`);
   });
 });
 

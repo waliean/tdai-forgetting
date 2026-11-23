@@ -119,8 +119,13 @@ function splitBlocks(text: string): string[] {
  * longer than `a`. Coverage asks "is each part of `a` present in `b`", which is what a
  * duplicate detector means. A brief statement inside a longer restatement of the same
  * fact scores 1.0 here and about 0.45 under Jaccard.
+ *
+ * Exported as the readable definition of the measure and used by the equivalence test to
+ * check the indexed path against it pair by pair. Production does not call it once per
+ * pair — `buildBlockIndex` prunes first, because re-splitting both documents inside every
+ * comparison was the 22× cost documented in docs/experiments/长文本门槛-2026-11-07.md §8.
  */
-function blockCoverageOf(a: string, b: string, blockSimilarity: number): number {
+export function blockCoverageOf(a: string, b: string, blockSimilarity: number): number {
   const blocksA = splitBlocks(a);
   const blocksB = splitBlocks(b);
   if (blocksA.length === 0 || blocksB.length === 0) return 0;
@@ -137,6 +142,106 @@ function blockCoverageOf(a: string, b: string, blockSimilarity: number): number 
     if (best >= blockSimilarity) matched++;
   }
   return matched / blocksA.length;
+}
+
+/** One record's blocks, shingled once so a pair comparison never re-does the work. */
+interface ShingledDoc {
+  index: number;
+  sets: Set<string>[];
+}
+
+/**
+ * Every block pair that clears `blockSimilarity`, found through an inverted index.
+ *
+ * Why this exists: the pairwise version re-split and re-shingled both documents inside
+ * every comparison, so the cost was O(pairs × blocks²) with a constant large enough to
+ * measure — 9.5 s for 860 production records against 0.42 s with the block path switched
+ * off (22×; docs/experiments/长文本门槛-2026-11-07.md §8). Shingling each record once and
+ * only comparing blocks that share a shingle is the same arithmetic done once instead of
+ * once per partner.
+ *
+ * The pruning is exact, not approximate. `jaccard(a,b) >= t` implies `|a∩b| >=
+ * t(|a|+|b|)/(1+t)`, and in particular `|a∩b| >= 1`, so two blocks can only clear the bar
+ * if they share at least one shingle. Blocks are bucketed by shingle, candidate pairs are
+ * counted, the length bound is applied, and only the survivors get the real Jaccard. Every
+ * pair the pairwise version would have accepted is still scored here.
+ *
+ * Returns per document pair the blocks of the **lower-indexed** document that found a
+ * match, i.e. exactly the numerator of `blockCoverageOf(lower, higher)`. Coverage is not
+ * symmetric, so which side a match is credited to decides the cluster: `blockCoverageOf`
+ * is always called with the earlier record first.
+ */
+function buildBlockIndex(
+  docs: ShingledDoc[],
+  types: string[],
+  blockSimilarity: number,
+  sameTypeOnly: boolean,
+): Map<string, { matchedBlocks: Set<number>; bestSim: number }> {
+  const blockDoc: number[] = [];
+  const blockSets: Set<string>[] = [];
+  for (const doc of docs) {
+    for (const set of doc.sets) {
+      blockDoc.push(doc.index);
+      blockSets.push(set);
+    }
+  }
+
+  const postings = new Map<string, number[]>();
+  for (let block = 0; block < blockSets.length; block++) {
+    for (const shingle of blockSets[block]) {
+      const list = postings.get(shingle);
+      if (list) list.push(block);
+      else postings.set(shingle, [block]);
+    }
+  }
+
+  const t = blockSimilarity;
+  const pairs = new Map<string, { matchedBlocks: Set<number>; bestSim: number }>();
+
+  for (let block = 0; block < blockSets.length; block++) {
+    const ownDoc = blockDoc[block];
+    const ownSet = blockSets[block];
+    // other block → how many of this block's shingles it shares
+    const shared = new Map<number, number>();
+    for (const shingle of ownSet) {
+      const list = postings.get(shingle);
+      if (!list) continue;
+      for (const other of list) {
+        if (other <= block) continue; // each unordered pair once
+        if (blockDoc[other] === ownDoc) continue;
+        shared.set(other, (shared.get(other) ?? 0) + 1);
+      }
+    }
+
+    for (const [other, intersection] of shared) {
+      const otherDoc = blockDoc[other];
+      if (sameTypeOnly && types[ownDoc] !== types[otherDoc]) continue;
+      const otherSet = blockSets[other];
+      // Necessary condition for Jaccard >= t, applied before the real computation.
+      const needed = (t * (ownSet.size + otherSet.size)) / (1 + t);
+      if (intersection < needed - 1e-9) continue;
+
+      const [small, large] = ownSet.size <= otherSet.size ? [ownSet, otherSet] : [otherSet, ownSet];
+      let common = 0;
+      for (const item of small) if (large.has(item)) common++;
+      const sim = common / (small.size + large.size - common);
+      if (sim < t) continue;
+
+      const lo = Math.min(ownDoc, otherDoc);
+      const hi = Math.max(ownDoc, otherDoc);
+      const loBlock = ownDoc === lo ? block : other;
+      const key = `${lo}|${hi}`;
+      const entry = pairs.get(key);
+      if (entry) {
+        entry.matchedBlocks.add(loBlock);
+        if (sim > entry.bestSim) entry.bestSim = sim;
+      } else {
+        pairs.set(key, { matchedBlocks: new Set([loBlock]), bestSim: sim });
+      }
+    }
+  }
+
+  return pairs;
 }
 
 /**
@@ -199,6 +304,30 @@ export function findRedundancyClusters(
     if (ra !== rb) parent.set(ra, rb);
   };
 
+  // ── The block path, computed once for the whole corpus ──
+  //
+  // Coverage has to be attributed to the lower-indexed side, and singles are not
+  // compared at all, so the indexed pass runs over every block-bearing document and the
+  // Jaccard pass skips those pairs. `long` marks which documents are eligible for it;
+  // a pair is on the block path when either side is long, exactly as before.
+  //
+  // Blocks are split and shingled exactly once per record, here. Doing it inside the pair
+  // loop was the original cost: the same document was re-split once per partner.
+  //
+  // Every record gets its blocks, not just the long ones. A pair takes the block path when
+  // *either* side is long, so a 300-character note paired with a 1200-character one is
+  // compared by coverage of the note — and the numerator of that comparison is a subset of
+  // the note's blocks. Skipping short records here would silently change which pairs merge.
+  const long = candidates.map((r) => opts.blockMinLength > 0 && r.content.length >= opts.blockMinLength);
+  const docs: ShingledDoc[] = candidates.map((r, index) => ({
+    index,
+    sets: splitBlocks(r.content).map((block) => shingles(block, 3)),
+  }));
+  const anyLong = long.some(Boolean);
+  const blockMatches = anyLong
+    ? buildBlockIndex(docs, candidates.map((r) => r.type), opts.blockSimilarity, opts.sameTypeOnly)
+    : new Map<string, { matchedBlocks: Set<number>; bestSim: number }>();
+
   const edgeSim = new Map<string, number>();
   for (let i = 0; i < candidates.length; i++) {
     for (let j = i + 1; j < candidates.length; j++) {
@@ -210,10 +339,17 @@ export function findRedundancyClusters(
       // Jaccard. The two branches ask different questions, so the length prefilter below
       // is deliberately skipped for the block path: a brief inside a longer restatement
       // is the exact case the prefilter was rejecting (0.43 < 0.7) before Jaccard ran.
-      const longEnough = opts.blockMinLength > 0 && (a.content.length >= opts.blockMinLength || b.content.length >= opts.blockMinLength);
+      const longEnough = long[i] || long[j];
       let sim: number;
       if (longEnough) {
-        sim = blockCoverageOf(a.content, b.content, opts.blockSimilarity);
+        const indexed = blockMatches.get(`${i}|${j}`);
+        if (!indexed) continue;
+        // Numerator from the index, denominator from this side's block count: that is
+        // blockCoverageOf(candidates[i], candidates[j]) without re-splitting either
+        // document. A record with no blocks has coverage 0 and never merges.
+        const blocksOfI = docs[i].sets.length;
+        if (blocksOfI === 0) continue;
+        sim = indexed.matchedBlocks.size / blocksOfI;
         if (sim < opts.blockCoverage) continue;
       } else {
         // Cheap prefilter: wildly different lengths cannot clear the Jaccard bar.
@@ -223,6 +359,9 @@ export function findRedundancyClusters(
         if (sim < opts.threshold) continue;
       }
       union(a.record_id, b.record_id);
+      // Stored as coverage, not as the best block-to-block similarity: `minSimilarity` is
+      // documented as "block coverage on the block path", and a reader comparing two runs
+      // must not silently get a different scale after this refactor.
       edgeSim.set(a.record_id + "|" + b.record_id, sim);
     }
   }
