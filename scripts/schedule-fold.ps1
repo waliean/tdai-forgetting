@@ -26,11 +26,19 @@
   within five seconds, so the documented "register only" command folded production on the spot.
   `-RunNow` is the only thing that runs a fold during setup.
 
-  Usage:
-    pwsh -File scripts/schedule-fold.ps1 -RepoRoot E:\tdai-forgetting -WhatIf
-    pwsh -File scripts/schedule-fold.ps1 -RepoRoot E:\tdai-forgetting
-    pwsh -File scripts/schedule-fold.ps1 -RepoRoot E:\tdai-forgetting -Remove
-    pwsh -File scripts/schedule-fold.ps1 -RepoRoot E:\tdai-forgetting -RunNow
+  Usage. `pwsh` is PowerShell 7 and is NOT installed on this host, so the `pwsh -File` form
+  below fails with "command not found" — which is how the first draft of this header was
+  wrong. `powershell` (5.1, shipped with Windows) runs this file fine, and is what the verified
+  drill used:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\schedule-fold.ps1 -RepoRoot E:\tdai-forgetting -WhatIf
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\schedule-fold.ps1 -RepoRoot E:\tdai-forgetting
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\schedule-fold.ps1 -RepoRoot E:\tdai-forgetting -Remove
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\schedule-fold.ps1 -RepoRoot E:\tdai-forgetting -RunNow
+
+  From a PowerShell prompt, `& .\scripts\schedule-fold.ps1 -RepoRoot E:\tdai-forgetting` is
+  equivalent and shorter. Any host with pwsh 7 installed may use `pwsh -File` instead; nothing
+  in the script is version-specific, but only 5.1 has been exercised.
 
   Nothing here is registered unless -WhatIf is absent; -WhatIf prints the exact task action.
 #>

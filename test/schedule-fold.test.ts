@@ -23,7 +23,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/schedule-fold.ps1", import.meta.url));
@@ -127,3 +127,30 @@ test(
     assert.match(r.stdout + r.stderr, /does-not-exist|Cannot find|not found/);
   },
 );
+
+test("the usage block names an interpreter that exists on this host", { skip: SKIP, timeout: 120_000 }, () => {
+  // The header told the operator to run `pwsh -File`, and `pwsh` is not installed on this host:
+  // the documented first command failed with "command not found". A usage block that no reader
+  // can paste is worse than none. Whichever interpreter a `#!` line names, the block has to
+  // mention the one Windows actually ships.
+  const text = readFileSync(SCRIPT, "utf8");
+  const block = /<#([\s\S]*?)#>/.exec(text)?.[1] ?? "";
+  assert.ok(block.length > 0, "the script must keep its help block");
+  // Match the interpreter at the start of a runnable line rather than immediately before
+  // `-File`: the verified form is `powershell -NoProfile -ExecutionPolicy Bypass -File ...`, and
+  // an earlier version of this assertion demanded the adjacent spelling and failed on it.
+  const documented = [...block.matchAll(/^\s*(pwsh|powershell)\b/gm)].map((m) => m[1]);
+  assert.ok(documented.length > 0, "the block must show how to run the script");
+  assert.ok(
+    documented.includes("powershell"),
+    "the block must show the Windows PowerShell form, since pwsh is not installed on this host",
+  );
+
+  // And the claim has to be true: if `pwsh` is genuinely absent here, every `pwsh -File` line
+  // in the block would be a command the reader cannot run. Rather than fail on that (a host
+  // with pwsh 7 is fine), require the block to say which interpreter was exercised.
+  const probe = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
+  if (probe.status !== 0) {
+    assert.match(block, /pwsh.{0,80}not installed|not installed.{0,80}pwsh/is, "state plainly that pwsh is not installed here");
+  }
+});
