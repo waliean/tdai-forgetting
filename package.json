@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "tdai-forgetting",
   "version": "0.1.0",
   "description": "Policy-based forgetting for TencentDB Agent Memory (tdai): retention scoring, pin semantics, redundancy-aware eviction, soft delete with audit.",
@@ -21,6 +21,7 @@
   },
   "files": [
     "src/",
+    "scripts/",
     "patches/",
     "docs/"
   ],

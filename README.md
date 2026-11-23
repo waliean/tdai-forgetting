@@ -49,15 +49,17 @@ node src/cli.ts apply --db /path/to/vectors.db --plan plan.json --notes "first a
 
 ### 1. 遗忘先是排序，然后才是删除
 
-检索时给每条命中乘一个系数，范围 `[0.3, 1.5]`：
+检索时给每条命中乘一个系数，范围 `[floor, 1.5]`，`floor` 默认 0.2：
 
 ```
-multiplier = clamp( decay + 0.5 * usage , 0.3 , 1.5 )
-decay      = 0.3 + 0.7 * 2^(-age / 30d)      # 半衰期，地板 0.3
-usage      = 1 - exp(-access_count / 5)      # 边际递减
+multiplier = clamp( decay + 0.5 * usage , floor , 1.5 )
+decay      = floor + (1 - floor) * 2^(-age / halfLifeDays)   # halfLifeDays 默认 10
+usage      = 1 - exp(-access_count / 5)                      # 边际递减
 ```
 
-系数最低压到 0.3，不归零也不丢候选——真正能出来的东西不会因为老而消失，只是排序往后。这是 [MemOS](https://github.com/MemTensor/MemOS) 的公式加 [mem0](https://github.com/mem0ai/mem0) 文档里的取值，不是发明。物理删除是另一件事，需要人确认。
+系数最低压到 `floor`（默认 0.2），不归零也不丢候选——真正能出来的东西不会因为老而消失，只是排序往后。这是 [MemOS](https://github.com/MemTensor/MemOS) 的公式加 [mem0](https://github.com/mem0ai/mem0) 文档里的取值，不是发明。物理删除是另一件事，需要人确认。
+
+`halfLifeDays` 与 `floor` 的默认值是 2026-11-06 用扫描数据重定过的（30→10、0.3→0.2），依据见[参数敏感度](docs/experiments/参数敏感度-2026-11-06.md)与[默认值修订](docs/experiments/默认值修订-2026-11-06.md)。系数下界就是 `floor` 本身，不是另一个单独写死的 0.3 —— 那两个数只在 `floor` 恰好是 0.3 时才一致。
 
 ### 2. pin 语义不是可选项
 
@@ -168,7 +170,11 @@ docs/status/         各阶段收口与交接记录
 - **orphan warn 会随归档率刷屏。** 归档记录被向量路径命中时打一条 `[L1-search] record_id=… has vector but NO metadata (orphan)`：这是 0004 生效的直接证据（查视图查不到 → 走跳过分支），但量级取决于归档率，生产开这套补丁后会持续刷。建议降到 debug 或按 record_id 采样，代码没改。
 - **容器内冒烟已做**（A4，通过 REV-001）。临时容器指向 `VACUUM INTO` 副本、换端口 8421、6.3 秒 healthy，`/v3/atomic/search` 返回 5 条，把排第一的记录归档后同一 query 仍 5 条且不含该 id（候选窗口回填到满），`docker logs` 里 error 级 0 条。证据与逐项数字在[补丁落地验证](docs/design/补丁落地验证-2026-10-26.md)第八节。
 - **回退已在新生产镜像上验过（2026-11-07）。** [回退演练指南](docs/guides/回退演练-2026-10-26.md) 记录了两遍副本上的完整回退（52 条归档记录全部恢复、召回复原、不改历史审计），但那次用的是打过补丁的树、生产仍在跑未打补丁镜像。此后换了新镜像，在生产容器上重做同样的往返：归档一条有向量的记录 → 重启 → 检索结果里消失；`rollback-forgetting.mjs --records` → 重启 → 重新出现。现场输出见 [生产切换](docs/experiments/生产切换-2026-11-07.md) 第四节。
-- **没有自动调度**。第一版故意只提供命令，不提供定时任务。阈值应该先被人工审几轮再自动化。
+- **机制齐全，但在生产上一次都没淘汰过记录（截至 2026-11-23）。** 生产库 927 条全是 `active`，`invalid_at` 为 0，审计表里只有 2026-11-07 手工验证留下的 1 条 archive（已回退）。原因是一条链：全库覆盖率 0.22% → 门关 → 淘汰打分忽略年龄 → 分数下界 0.550 而 `archiveThreshold` 是 0.45 → 一次都不会命中。唯一的开门动作是 `fold`，而它从未被自动跑过（日志积压了 29 行没人折）。**这不是 bug，是没人推它**：在副本上折一次日志，覆盖率到 10.57%、门开、`plan` 立刻变成 `retired 83`。判据、实测与决策见[衰减与淘汰的门](docs/guides/衰减与淘汰的门-2026-11-23.md)。
+- **`fold` 现在有锁，能定时跑。** 两个 fold 同时读同一个日志会让同一次访问记两遍，计数直接决定谁被淘汰，所以 `src/fold-lock.ts` 用独占锁文件挡住第二个（exit 5，什么都不读）。定时走`宿主机计划任务`（`scripts/schedule-fold.ps1`），跑的是容器内 `write-in-container.ts --cmd fold`，不改镜像、不用重启。步骤见[折叠与淘汰 runbook](docs/guides/折叠与淘汰-runbook-2026-11-23.md)。
+- **`apply` 会拒绝淘汰超过 30% 的计划。** `MAX_EVICTION_SHARE = 0.3`，与 `healthcheck` 的 `evictionRate > 30% FAIL` 是同一个数。这道闸装在 applier 层而不是 planner 层，因为 `apply --plan <file>` 根本不经过 planner。`--allow-mass-eviction` 显式放行，`--max-evictions <n>` 在规划阶段就掐掉。语料小于 `minRetain`（100）时不生效——"3 条里动 2 条"是夹具，不是策略失误。
+- **`minRetain` 只是 quota 通道的下限**，不是全局存活下限。2026-11-23 决定保持这样：改成全局会静默压住分位退休，而分位退休的全部意义就是取语料自身底部那一档。防"一次清空"的职责交给上一条的 30% 闸。
+- **失效标记（`supersede`）全链路可用，但生产上一次都没用过。** `invalid_at` / `superseded_by` 都是 0。它不依赖访问证据，所以不受覆盖率门限制——对一份证据稀疏的语料，这条路的实际覆盖面比策略淘汰大得多。
 - **访问追踪已接线，但只在补丁里，且默认开启。** append-only 日志 + 离线折叠在本仓库（`src/recall.ts`），接进 `executeMemorySearch` 的是 `patches/0104-l1-recall-telemetry.patch`（叠在 0101–0103 之上）。它把 `memory.recall.accessLog.enabled` 的默认值定为 `true`，等于给检索路径加一次同步追加写——实测约 +0.14ms（基线 1.02ms 的 13.6%），详见[访问追踪延迟](docs/experiments/访问追踪延迟-2026-10-26.md)。不想要这个开销就把 `enabled` 显式设为 `false`。
 - **只处理 L1**。L0 对话、L2 场景、L3 画像的淘汰策略不同，不在本次范围。
 - **shingle 相似度对长文本的问题已处理**（画布 D5）。4-gram Jaccard 确实随长度稀释：100 字前缀比对 200 字文档是 0.506，比对 1200 字文档剩 0.111，单阈值无解。现在超过 400 字改按句子块覆盖率比较，在长文本语料上真重复召回 **60/60**、误合并 **0/7080**；分档阈值方案召回同样是 60/60 但误合并 **9.4%**，已否决。代价是长文本的比较从 O(1) Jaccard 变成块间两两比较。
