@@ -21,8 +21,8 @@ import { createTempDb, insertRecords, makeRecord } from "./fixtures.ts";
 const SCRIPT = fileURLToPath(new URL("../scripts/healthcheck.ts", import.meta.url));
 const NOW = new Date("2026-10-26T12:00:00.000Z");
 
-function run(dbPath: string): { status: number; stdout: string; stderr: string } {
-  const result = spawnSync(process.execPath, [SCRIPT, "--db", dbPath], { encoding: "utf8" });
+function run(dbPath: string, extra: string[] = []): { status: number; stdout: string; stderr: string } {
+  const result = spawnSync(process.execPath, [SCRIPT, "--db", dbPath, ...extra], { encoding: "utf8" });
   return { status: result.status ?? -1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
@@ -48,12 +48,12 @@ function seededDb(): { path: string; runId: string; cleanup: () => void } {
   return { path: db.path, runId: result.runId, cleanup: db.cleanup };
 }
 
-test("a healthy database exits 0 and prints all four checks", () => {
+test("a healthy database exits 0 and prints every check", () => {
   const db = seededDb();
   try {
     const r = run(db.path);
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    for (const name of ["coverage", "evictionRate", "pinIntact", "auditGaps"]) {
+    for (const name of ["coverage", "evictionRate", "pinIntact", "auditGaps", "vectorCoverage", "vectorShape"]) {
       assert.match(r.stdout, new RegExp(`\\b${name}\\b`), `missing check ${name}`);
     }
     assert.match(r.stdout, /all checks OK|WARN/);
@@ -128,6 +128,225 @@ test("a database with no forgetting schema is reported, not crashed on", () => {
   }
 });
 
+/**
+ * Give the fixture the minimum a vector store leaves behind: the `l1_vec` virtual table's
+ * name in sqlite_master plus the rowids table. The vec0 module itself is never needed —
+ * the check reads `l1_vec_rowids`, which is ordinary SQLite — and that is the point: a
+ * read-only script with no extension loaded still has to be able to see an empty channel.
+ *
+ * `dimensions` writes the shape a real store leaves behind: one `l1_vec_chunks` row with
+ * `size` slots and one `l1_vec_vector_chunks00` blob of `size × dimensions × 4` bytes, plus
+ * an `embedding_meta` row. Passing `claimed` separately is what lets a test make the two
+ * disagree, which is the failure the shape check exists for.
+ */
+function addVectorTables(
+  dbPath: string,
+  embeddedIds: string[],
+  opts: { dimensions?: number; claimed?: number | null } = {},
+): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS l1_vec_rowids (id TEXT PRIMARY KEY, chunk_id INTEGER, chunk_offset INTEGER)",
+    );
+    // `l1_vec` is a plain table rather than a vec0 virtual table: sqlite_master only needs an
+    // entry with that name, and creating the real module would require loading the extension
+    // this script deliberately does without. The DDL text still carries `float[N]`, because
+    // that string is one of the three width sources the shape check reads.
+    if (opts.dimensions === undefined) {
+      db.exec("CREATE TABLE IF NOT EXISTS l1_vec (placeholder TEXT)");
+    } else {
+      db.exec(
+        `CREATE TABLE IF NOT EXISTS l1_vec (record_id TEXT PRIMARY KEY, embedding float[${opts.dimensions}], updated_time TEXT DEFAULT '')`,
+      );
+    }
+    // Every id gets its own slot: offset 0, 1, 2 … in chunk 1 — the layout vec0 writes when
+    // records are inserted one by one, and what `readStoredVector` needs to find each vector.
+    // `chunk_id` is 1, not 0: vec0 numbers chunks from 1, and a 0 here looks like "no such
+    // chunk" rather than "first chunk".
+    const insert = db.prepare("INSERT INTO l1_vec_rowids (id, chunk_id, chunk_offset) VALUES (?, 1, ?)");
+    embeddedIds.forEach((id, index) => insert.run(id, index));
+
+    if (opts.dimensions === undefined) return;
+    // One slot per embedded id: the blob must be large enough that every offset written above
+    // lands inside it, or `readStoredVector` correctly reports "past the blob" and the test
+    // would be measuring the fixture's arithmetic instead of the check.
+    const slots = Math.max(4, embeddedIds.length);
+    db.exec("CREATE TABLE IF NOT EXISTS l1_vec_chunks (chunk_id INTEGER PRIMARY KEY, size INTEGER, validity BLOB, rowids BLOB)");
+    db.exec("CREATE TABLE IF NOT EXISTS l1_vec_vector_chunks00 (rowid INTEGER PRIMARY KEY, vectors BLOB)");
+    db.prepare("INSERT OR REPLACE INTO l1_vec_chunks (chunk_id, size, validity, rowids) VALUES (1, ?, zeroblob(4), zeroblob(32))").run(
+      slots,
+    );
+    db.prepare("INSERT OR REPLACE INTO l1_vec_vector_chunks00 (rowid, vectors) VALUES (1, zeroblob(?))").run(
+      slots * opts.dimensions * 4,
+    );
+    const claimed = opts.claimed === undefined ? opts.dimensions : opts.claimed;
+    db.exec("CREATE TABLE IF NOT EXISTS embedding_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    if (claimed === null) {
+      db.prepare("DELETE FROM embedding_meta WHERE key = 'embedding_provider_info'").run();
+    } else {
+      db.prepare(
+        "INSERT OR REPLACE INTO embedding_meta (key, value) VALUES ('embedding_provider_info', ?)",
+      ).run(JSON.stringify({ provider: "openai", model: "test-model", dimensions: claimed }));
+    }
+  } finally {
+    db.close();
+  }
+}
+
+test("a vector channel of the wrong width fails even though every row has a vector", () => {
+  // The failure a count cannot see: reindex at 1024 dimensions, then reconfigure the
+  // provider to 1536. Every row is present; searches embed at 1536 and the stored vectors
+  // are 1024 wide, so the vector channel returns nothing while every counter reads healthy.
+  const db = seededDb();
+  try {
+    const reader = new DatabaseSync(db.path, { readOnly: true });
+    const ids = (
+      reader.prepare("SELECT record_id FROM l1_records").all() as unknown as Array<{ record_id: string }>
+    ).map((r) => r.record_id);
+    reader.close();
+
+    addVectorTables(db.path, ids, { dimensions: 1024, claimed: 1536 });
+    const r = run(db.path);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stdout, /vectorCoverage\s+\d+ \/ \d+\s+OK/, "the count is still full — that is the point");
+    assert.match(r.stdout, /vectorShape\s+1024d ≠ 1536d\s+FAIL/);
+    assert.match(r.stdout, /embedding_meta claims/);
+    assert.match(r.stdout, /1 FAIL, 0 WARN: vectorShape/);
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("missing embedding_meta with vectors present is a WARN, not a silent pass", () => {
+  const db = seededDb();
+  try {
+    const reader = new DatabaseSync(db.path, { readOnly: true });
+    const ids = (
+      reader.prepare("SELECT record_id FROM l1_records").all() as unknown as Array<{ record_id: string }>
+    ).map((r) => r.record_id);
+    reader.close();
+
+    addVectorTables(db.path, ids, { dimensions: 1024, claimed: null });
+    const r = run(db.path);
+    assert.equal(r.status, 0, "a WARN must not fail the exit code");
+    assert.match(r.stdout, /vectorShape\s+1024d\s+WARN/);
+    assert.match(r.stdout, /embedding_meta is missing or unreadable/);
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("an empty vector channel fails vectorCoverage even though the store is not degraded", () => {
+  // The 2026-11-07 incident, expressed as a fixture: the provider changed, `init()`
+  // dropped the vector tables, and `/health` kept saying `stores.vectorStore: true`
+  // because the store is healthy — it is empty. Nothing else in the system notices.
+  const db = seededDb();
+  try {
+    addVectorTables(db.path, []);
+    const r = run(db.path);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stdout, /vectorCoverage\s+0 \/ \d+\s+FAIL/);
+    assert.match(r.stdout, /vector channel is EMPTY/);
+    assert.match(r.stdout, /reindex-vectors\.ts/);
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("full vector coverage is OK, and partial coverage is only a WARN", () => {
+  const db = seededDb();
+  try {
+    const db2 = new DatabaseSync(db.path, { readOnly: true });
+    const ids = (
+      db2.prepare("SELECT record_id FROM l1_records").all() as unknown as Array<{ record_id: string }>
+    ).map((r) => r.record_id);
+    db2.close();
+
+    addVectorTables(db.path, ids);
+    const full = run(db.path);
+    assert.equal(full.status, 0, full.stdout);
+    assert.match(full.stdout, new RegExp(`vectorCoverage\\s+${ids.length} / ${ids.length}\\s+OK`));
+
+    // Partial is normal operation — records arrive faster than they are embedded — so it
+    // must not fail the check, or a scheduler would page someone every busy minute.
+    const partialDb = seededDb();
+    try {
+      addVectorTables(partialDb.path, ids.slice(0, 2));
+      const partial = run(partialDb.path);
+      assert.match(partial.stdout, /vectorCoverage\s+2 \/ \d+\s+WARN/);
+      assert.equal(partial.status, 0, "a WARN must not fail the exit code");
+    } finally {
+      partialDb.cleanup();
+    }
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("a rollback run does not become the latest run for evictionRate or auditGaps", () => {
+  // Found on the production database on 2026-11-07, right after a rollback drill: the
+  // rollback writes its own run row (archived 0, retired 0) and its own audit row
+  // (action 'rollback'), so "latest run" read "1 audit row vs 0 evictions" and FAILed on
+  // a database with nothing wrong with it. A rollback is not a policy run.
+  const db = seededDb();
+  try {
+    const writer = new DatabaseSync(db.path);
+    try {
+      writer
+        .prepare(
+          `INSERT INTO forgetting_runs (run_id, started_at, finished_at, mode, actor, policy_json, total, pinned, archived, retired, kept, status, notes)
+           VALUES ('rb-after', '2099-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z', 'rollback', 'test', '{}', 1, 0, 0, 0, 1, 'completed', 'drill')`,
+        )
+        .run();
+      writer
+        .prepare(
+          `INSERT INTO forgetting_audit (audit_id, run_id, record_id, action, from_state, to_state, score, reason, decided_at, decided_at_ms)
+           VALUES ('a-rb', 'rb-after', 'old', 'rollback', 'archived', 'active', 0.1, 'rollback drill', '2099-01-01T00:00:00.000Z', 1)`,
+        )
+        .run();
+    } finally {
+      writer.close();
+    }
+    const r = run(db.path);
+    assert.match(r.stdout, /auditGaps\s+\d+ \/ \d+\s+OK/, "the rollback row must not be mistaken for an audit gap");
+    assert.doesNotMatch(r.stdout, /latest run rb-after/);
+    assert.equal(r.status, 0, r.stdout);
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("a one-record plan does not produce a 100% eviction rate", () => {
+  // Same incident, second false positive: the production drill archived one record with a
+  // hand-built one-record plan, and "1 of 1" read as 100% — a FAIL on a healthy database.
+  // A plan smaller than minRetain is surgical, not a policy run.
+  const db = seededDb();
+  try {
+    const writer = new DatabaseSync(db.path);
+    try {
+      writer
+        .prepare("UPDATE forgetting_runs SET total = 1, archived = 1, retired = 0 WHERE run_id = ?")
+        .run(db.runId);
+      writer.prepare("DELETE FROM forgetting_audit WHERE run_id = ?").run(db.runId);
+      writer
+        .prepare(
+          `INSERT INTO forgetting_audit (audit_id, run_id, record_id, action, from_state, to_state, score, reason, decided_at, decided_at_ms)
+           VALUES ('a1', ?, 'old', 'archive', 'active', 'archived', 0.1, 'drill', '2026-10-26T12:00:00.000Z', 1)`,
+        )
+        .run(db.runId);
+    } finally {
+      writer.close();
+    }
+    const r = run(db.path);
+    assert.match(r.stdout, /evictionRate\s+100\.0%\s+SKIP/);
+    assert.match(r.stdout, /a rate needs at least 100/);
+    assert.equal(r.status, 0, r.stdout);
+  } finally {
+    db.cleanup();
+  }
+});
+
 test("the check leaves the database byte-identical", () => {
   const db = seededDb();
   try {
@@ -150,6 +369,105 @@ test("the check leaves the database byte-identical", () => {
     } finally {
       after.close();
     }
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("vectorContent is skipped unless asked, and says so rather than hiding", () => {
+  // The default run must stay read-only and offline: a scheduler calling this every day
+  // should never touch an embedding endpoint. The line is still printed, so a reader cannot
+  // mistake "not checked" for "checked and fine".
+  const db = seededDb();
+  try {
+    const reader = new DatabaseSync(db.path, { readOnly: true });
+    const ids = (
+      reader.prepare("SELECT record_id FROM l1_records").all() as unknown as Array<{ record_id: string }>
+    ).map((r) => r.record_id);
+    reader.close();
+    addVectorTables(db.path, ids, { dimensions: 1024 });
+
+    const r = run(db.path);
+    assert.match(r.stdout, /vectorContent\s+n\/a\s+SKIP\s+not requested/);
+    assert.equal(r.status, 0, r.stdout);
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("on a keyword-only database every vector check says SKIP, none of them disappears", () => {
+  // Three separate SKIP lines, not one: a missing line is ambiguous between "not applicable"
+  // and "this script no longer knows how to look", and a reader cannot tell those apart.
+  const db = seededDb();
+  try {
+    const r = run(db.path);
+    for (const name of ["vectorCoverage", "vectorShape", "vectorContent"]) {
+      assert.match(
+        r.stdout,
+        new RegExp(`${name}\\s+n\\/a\\s+SKIP\\s+no vector store`),
+        `${name} must print a SKIP line on a keyword-only database`,
+      );
+    }
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("--verify-vectors without an endpoint is a WARN, not a FAIL and not silence", () => {
+  const db = seededDb();
+  try {
+    // The check only exists once there is a vector store; on a keyword-only database the
+    // right answer is SKIP, so the fixture has to have vectors for this to test anything.
+    const reader = new DatabaseSync(db.path, { readOnly: true });
+    const ids = (
+      reader.prepare("SELECT record_id FROM l1_records").all() as unknown as Array<{ record_id: string }>
+    ).map((r) => r.record_id);
+    reader.close();
+    addVectorTables(db.path, ids, { dimensions: 1024 });
+
+    const r = run(db.path, ["--verify-vectors"]);
+    assert.match(r.stdout, /vectorContent\s+n\/a\s+WARN\s+--verify-vectors needs --base-url and --model/);
+    assert.equal(r.status, 0, "a half-configured check must not fail the exit code");
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("--verify-vectors against an unreachable endpoint is a WARN, not a FAIL", () => {
+  // Port 9 (discard) on loopback: the connection is refused immediately, so this stays fast.
+  // The fixture needs a vector store first: the check only exists once there are vectors to
+  // compare, and on a keyword-only database the right answer is SKIP.
+  const db = seededDb();
+  try {
+    const reader = new DatabaseSync(db.path, { readOnly: true });
+    const ids = (
+      reader.prepare("SELECT record_id FROM l1_records").all() as unknown as Array<{ record_id: string }>
+    ).map((r) => r.record_id);
+    reader.close();
+    addVectorTables(db.path, ids, { dimensions: 1024 });
+
+    const r = run(db.path, [
+      "--verify-vectors",
+      "--base-url",
+      "http://127.0.0.1:9/v1",
+      "--model",
+      "unused",
+      "--sample",
+      "1",
+    ]);
+    assert.match(r.stdout, /vectorContent\s+n\/a\s+WARN\s+embedding endpoint unreachable/);
+    assert.equal(r.status, 0, r.stdout);
+  } finally {
+    db.cleanup();
+  }
+});
+
+test("an unknown option is a usage error, not a silently different check", () => {
+  const db = seededDb();
+  try {
+    const r = run(db.path, ["--bogus"]);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /unknown option --bogus/);
   } finally {
     db.cleanup();
   }
