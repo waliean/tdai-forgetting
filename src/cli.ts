@@ -129,7 +129,9 @@ Options:
   --plan <path>          Read a previously saved plan (apply only)
   --dry-run              Compute but do not write (apply only)
   --notes <text>         Note stored on the run row (apply only)
-  --max-evictions <n>    Cap how many records one plan may demote (plan/apply; default no cap)
+  --max-evictions <n>    Cap how many records one plan may demote (plan, and apply without
+                         --plan; default no cap). Refused together with --plan, because the
+                         cap has no plan to act on there.
   --allow-mass-eviction  Write a plan that moves more than 30% of the corpus. Without this,
                          such a plan is refused and nothing is written (apply only)
   --json                 Emit machine-readable JSON instead of a summary
@@ -351,6 +353,20 @@ async function main(argv: string[]): Promise<number> {
   if (command === "apply") {
     let plan: ForgettingPlanReport;
     if (values.plan) {
+      // `--max-evictions` caps what the *planner* produces, so it has nothing to act on here:
+      // a plan read from disk is already decided. Silently ignoring it was the behaviour until
+      // 2026-11-23 — `apply --plan plan.json --max-evictions 5` wrote all 83 retirements the
+      // file asked for while the operator believed they had capped it at 5. Refusing the
+      // combination is the only honest answer; capping inside the applier instead would leave
+      // the run row describing a plan nobody wrote.
+      if (values["max-evictions"] !== undefined) {
+        process.stderr.write(
+          "error: --max-evictions cannot be combined with --plan: the cap applies to a plan the " +
+            "planner builds, and a plan read from a file is already decided\n" +
+            "  drop --plan to plan and cap in one step, or drop --max-evictions to write the file as-is\n",
+        );
+        return 2;
+      }
       plan = JSON.parse(readFileSync(values.plan, "utf8")) as ForgettingPlanReport;
     } else {
       const records = loadRecords(dbPath, { team_id: values.team, agent_id: values.agent, user_id: values.user });
