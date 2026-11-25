@@ -31,6 +31,7 @@ import { loadRecords } from "../src/adapters/tdai-sqlite.ts";
 import { applyPins } from "../src/pin.ts";
 import { DEFAULT_EVICTION } from "../src/planner.ts";
 import { DEFAULT_DECAY, hasAccessSignal, trackingCoverage } from "../src/scoring.ts";
+import { judgeFoldSchedule, queryTaskInfo } from "../src/fold-schedule.ts";
 
 type Status = "OK" | "WARN" | "FAIL" | "SKIP";
 
@@ -76,6 +77,23 @@ interface HealthOptions {
    * closed gate: the evidence exists on disk and has not been folded into the counters.
    */
   logPath: string | null;
+  /**
+   * The scheduled fold to ask about, or null when the caller did not name one.
+   *
+   * Not defaulted to `tdai-forgetting-fold`: this check runs against fixture databases in CI
+   * and on machines that never registered a task, and a default would turn "this deployment
+   * does not schedule a fold" into a FAIL on every one of them. Naming the task is the statement
+   * that folding here is supposed to be scheduled.
+   */
+  foldTask: string | null;
+  /**
+   * Minutes between scheduled folds, used to judge whether a last run is stale.
+   *
+   * Taken from the operator rather than read from the task's own trigger XML: the honesty of
+   * the judgement depends on the number the operator *intended*, and a trigger that was edited
+   * to fire once a day would silently make every check pass.
+   */
+  foldIntervalMinutes: number;
 }
 
 function parseArgs(argv: string[]): HealthOptions {
@@ -89,6 +107,8 @@ function parseArgs(argv: string[]): HealthOptions {
     apiKey: "ollama",
     minCosine: 0.9,
     logPath: null,
+    foldTask: null,
+    foldIntervalMinutes: 60,
   };
   const take = (i: number): string => argv[i + 1] ?? "";
   for (let i = 0; i < argv.length; i++) {
@@ -130,6 +150,14 @@ function parseArgs(argv: string[]): HealthOptions {
         break;
       case "--log":
         opts.logPath = inline ?? take(i);
+        if (inline === null) i++;
+        break;
+      case "--fold-task":
+        opts.foldTask = inline ?? take(i);
+        if (inline === null) i++;
+        break;
+      case "--fold-interval":
+        opts.foldIntervalMinutes = Number(inline ?? take(i));
         if (inline === null) i++;
         break;
       default:
@@ -402,14 +430,21 @@ async function verifyVectorContent(
 }
 
 /**
- * How much evidence is sitting in the access log, unfolded.
+ * How much evidence is sitting in the access log, unfolded, and how long the oldest of it has
+ * been waiting.
  *
  * Reads the file rather than the database, because the whole point is the gap between the
  * two: the log grows on every search and only a `fold` moves it into `access_count`. Returns
  * `null` when the file cannot be read, which the caller reports as SKIP rather than as a
  * clean bill of health — "I could not look" and "there is nothing there" are different.
+ *
+ * `oldestAt` is the whole reason this returns more than a count. Measured 2026-11-25: a line
+ * written at 01:03 was still unfolded at 17:25 — 16h22m of a schedule that runs hourly. The
+ * check reported `1 lines WARN`, which is the same line it prints for a log written one second
+ * ago. The count answers "is there work"; the age answers "is the worker running", and only
+ * the second one can tell a healthy backlog from a dead schedule.
  */
-function readPendingLog(logPath: string): { lines: number; recordIds: string[] } | null {
+function readPendingLog(logPath: string): { lines: number; recordIds: string[]; oldestAt: string | null } | null {
   let raw: string;
   try {
     raw = readFileSync(logPath, "utf8");
@@ -418,17 +453,37 @@ function readPendingLog(logPath: string): { lines: number; recordIds: string[] }
   }
   const lines = raw.split("\n").filter((l) => l.trim().length > 0);
   const ids = new Set<string>();
+  let oldestMs = Number.POSITIVE_INFINITY;
   for (const line of lines) {
     try {
-      const parsed = JSON.parse(line) as { hits?: string[] };
+      const parsed = JSON.parse(line) as { hits?: string[]; at?: string };
       for (const id of parsed.hits ?? []) ids.add(id);
+      // `at` is written by `appendRecall`; a line without one is a line this check cannot age,
+      // which is not the same as a fresh line and must not be averaged in as one.
+      if (typeof parsed.at === "string") {
+        const ms = Date.parse(parsed.at);
+        if (!Number.isNaN(ms) && ms < oldestMs) oldestMs = ms;
+      }
     } catch {
       // A torn final line is expected when the process died mid-append, and a line this
       // check cannot parse is one `fold` would skip too. Counting it as a line but not as
       // a record keeps the two numbers honest about different things.
     }
   }
-  return { lines: lines.length, recordIds: [...ids] };
+  return {
+    lines: lines.length,
+    recordIds: [...ids],
+    oldestAt: Number.isFinite(oldestMs) ? new Date(oldestMs).toISOString() : null,
+  };
+}
+
+/** "16h", "2d", "3m" — short enough for a value column that is right-aligned to 8 chars. */
+function shortAge(fromIso: string, now: Date): string {
+  const mins = Math.max(0, Math.round((now.getTime() - Date.parse(fromIso)) / 60_000));
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return `${hours}h`;
+  return `${Math.round(hours / 24)}d`;
 }
 
 async function main(): Promise<void> {
@@ -575,16 +630,63 @@ async function main(): Promise<void> {
         const known = new Set(records.map((r) => r.record_id));
         const fresh = pending.recordIds.filter((id) => known.has(id) && !tracked.has(id)).length;
         const after = records.length > 0 ? (tracked.size + fresh) / records.length : 0;
+        // The age of the oldest line is what separates "a fold is due" from "the folder is
+        // dead". `--fold-interval` is the intent; three intervals of grace means one missed
+        // tick is not a fault, and a schedule that has not drained anything for three is.
+        const staleAfterMinutes = 3 * opts.foldIntervalMinutes;
+        const ageMinutes =
+          pending.oldestAt === null ? null : Math.round((Date.now() - Date.parse(pending.oldestAt)) / 60_000);
+        const stale = ageMinutes !== null && ageMinutes > staleAfterMinutes;
         checks.push({
           name: "pendingAccessLog",
           status: "WARN",
-          value: `${pending.lines} lines`,
+          value: pending.oldestAt === null ? `${pending.lines} lines` : shortAge(pending.oldestAt, new Date()),
           detail:
-            `${pending.recordIds.length} distinct record(s), ${fresh} of them still untracked; ` +
-            `folding would move coverage to ${(after * 100).toFixed(1)}% ` +
-            (after >= DEFAULT_DECAY.minTrackingCoverage ? "(gate would open)" : "(gate would stay shut)"),
+            `${pending.lines} line(s), ${pending.recordIds.length} distinct record(s), ` +
+            `${fresh} of them still untracked; folding would move coverage to ${(after * 100).toFixed(1)}% ` +
+            (after >= DEFAULT_DECAY.minTrackingCoverage ? "(gate would open)" : "(gate would stay shut)") +
+            (pending.oldestAt === null
+              ? "; no line carries an `at`, so the backlog cannot be aged"
+              : stale
+                ? `; the oldest line has waited ${ageMinutes} minute(s) against a ` +
+                  `${opts.foldIntervalMinutes}-minute fold schedule — the fold is not keeping up`
+                : `; oldest line is ${ageMinutes} minute(s) old, within the ${staleAfterMinutes}-minute budget`),
         });
       }
+    }
+
+    // 1d. The scheduled fold: is the thing that drains 1c actually running?
+    //
+    //     This is the check the 2026-11-25 incident earned. `fold` had been scheduled hourly
+    //     for 42 hours and folded nothing: the containers were created with `--restart no` so a
+    //     reboot left `tdai-memory-core` down, and every tick exited 2 on "container is not
+    //     running". Nothing said so -- the scheduler keeps one `LastTaskResult`, the next tick
+    //     overwrote it with 0 the moment the container came back, and the operational log is off
+    //     by default. A shadow of it survived only as a log line that had waited 16h22m, and
+    //     reading that required subtracting two timestamps by hand.
+    //
+    //     Optional (`--fold-task`), for the reason given on the option: on a fixture database or
+    //     a host that never scheduled a fold, "no task" is the correct state, not a failure.
+    //     The line is printed either way so its absence never has to be interpreted.
+    if (!opts.foldTask) {
+      checks.push({
+        name: "foldSchedule",
+        status: "SKIP",
+        value: "n/a",
+        detail: "not requested (--fold-task <name>)",
+      });
+    } else {
+      const info = queryTaskInfo(opts.foldTask);
+      const verdict = judgeFoldSchedule(info, {
+        now: new Date(),
+        everyMinutes: opts.foldIntervalMinutes,
+        taskName: opts.foldTask,
+        unavailable:
+          process.platform === "win32"
+            ? `could not query task ${opts.foldTask} (PowerShell unavailable, or the name is not a plain task name)`
+            : `scheduled tasks are only queried on Windows; run this check there`,
+      });
+      checks.push({ name: "foldSchedule", ...verdict });
     }
 
     // 2. Eviction rate of the most recent run. One spike is a WARN; a third of the live

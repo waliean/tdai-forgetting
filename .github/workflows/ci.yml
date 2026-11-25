@@ -45,7 +45,7 @@ jobs:
           node scripts/ci-healthcheck-fixture.ts /tmp/hc build
           node scripts/healthcheck.ts --db /tmp/hc/vectors.db --log /tmp/hc/recall-access.jsonl \
             | tee /tmp/hc/out.txt
-          for name in coverage gateHeadroom pendingAccessLog evictionRate pinIntact auditGaps \
+          for name in coverage gateHeadroom pendingAccessLog foldSchedule evictionRate pinIntact auditGaps \
                       vectorCoverage vectorShape vectorContent; do
             grep -q "$name" /tmp/hc/out.txt || { echo "missing check: $name"; exit 1; }
           done

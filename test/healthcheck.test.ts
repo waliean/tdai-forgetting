@@ -557,8 +557,13 @@ test("a waiting access log becomes a WARN that says how much folding would move 
     writeFileSync(logPath, lines.join("\n") + "\n", "utf8");
 
     const r = run(db.path, ["--log", logPath]);
-    assert.match(r.stdout, new RegExp(`pendingAccessLog\\s+${ids.length} lines\\s+WARN`));
+    // The value column now carries the *age of the oldest line*, not the line count: two logs
+    // with the same count must read differently when one has been waiting, which is the whole
+    // point of the 2026-11-25 fix. The count moved into the detail, where it still has to be.
+    assert.match(r.stdout, /pendingAccessLog\s+\d+d\s+WARN/);
+    assert.match(r.stdout, new RegExp(`pendingAccessLog\\s+\\S+\\s+WARN\\s+${ids.length} line\\(s\\)`));
     assert.match(r.stdout, /folding would move coverage to 100\.0% \(gate would open\)/);
+    assert.match(r.stdout, /the fold is not keeping up/, "a log stamped 2026-11-22 is stale by any clock");
   } finally {
     db.cleanup();
     rmSync(logDir, { recursive: true, force: true });

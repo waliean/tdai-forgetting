@@ -73,6 +73,11 @@ if (mode === "break") {
 
 // One line naming a record nothing has counted yet, so `pendingAccessLog` reports a WARN in
 // both modes. Written last so a failure above leaves no half-built fixture behind.
-writeFileSync(logPath, JSON.stringify({ at: "2026-11-22T00:00:00.000Z", hits: ["m_0"] }) + "\n", "utf8");
+//
+// Stamped `now` rather than a fixed past date: since 2026-11-25 the check also reports how long
+// the oldest line has waited, and a hardcoded 2026-11-22 made every CI run print "the fold is
+// not keeping up" about a fixture nobody ever scheduled a fold for. The smoke step is about the
+// line being a WARN, not about a backlog that fixture invented.
+writeFileSync(logPath, JSON.stringify({ at: new Date().toISOString(), hits: ["m_0"] }) + "\n", "utf8");
 
 process.stdout.write(`built ${dbPath} (${mode}) and ${logPath}\n`);
