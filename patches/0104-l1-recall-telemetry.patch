@@ -289,7 +289,7 @@ new file mode 100644
 index 0000000..364129b
 --- /dev/null
 +++ b/MemoryCore/src/forgetting/recall.ts
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,238 @@
 +/**
 + * Recall evidence.
 + *
@@ -362,6 +362,15 @@ index 0000000..364129b
 +  /** Rows actually updated; zero here with linesRead > 0 means the ids no longer exist. */
 +  rowsUpdated: number;
 +  archivePath?: string;
++  /**
++   * Present only on a dry run, where nothing was written and nothing was renamed.
++   *
++   * Deliberately optional rather than a required boolean: a real fold's result keeps exactly the
++   * shape it had before this flag existed, so every caller that compares the JSON object (and
++   * every stored report) stays valid. A machine caller distinguishes the two by its presence,
++   * which is also how it avoids reading a rehearsal as a completed fold.
++   */
++  dryRun?: true;
 +}
 +
 +/**
@@ -382,11 +391,31 @@ index 0000000..364129b
 +   * landed outside it and the test failed while the code was fine.
 +   */
 +  now?: Date;
++  /**
++   * Report what a fold would do, and change nothing: no counter, no rename.
++   *
++   * Added 2026-11-27 because the CLI accepted `--dry-run` on `fold` and ignored it. That was
++   * measured on production: a "rehearsal" moved five records' counters and archived the live
++   * log. Accepting a flag that means nothing is worse than rejecting it — an unknown option
++   * exits non-zero and the operator finds out immediately, while this one returned 0 and
++   * printed a report that looked exactly like a completed fold.
++   *
++   * The database is opened read-only here rather than opened for writing and rolled back. A
++   * rollback still takes a write lock, still touches the WAL, and would still let a bug in the
++   * rollback path write on a command whose entire promise is "this cannot write".
++   */
++  dryRun?: boolean;
 +}
 +
 +export function foldAccessLog(dbPath: string, logPath: string, opts: FoldOptions = {}): FoldResult {
++  // `dryRun` is carried on every early return as well as the normal one, so a caller never has
++  // to ask "was this a rehearsal?" and get two different answers depending on how much work the
++  // log happened to contain.
++  const rehearsal = opts.dryRun === true;
 +  if (!existsSync(logPath) || statSync(logPath).size === 0) {
-+    return { linesRead: 0, recordsTouched: 0, rowsUpdated: 0 };
++    return rehearsal
++      ? { linesRead: 0, recordsTouched: 0, rowsUpdated: 0, dryRun: true }
++      : { linesRead: 0, recordsTouched: 0, rowsUpdated: 0 };
 +  }
 +
 +  const lines = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim().length > 0);
@@ -410,7 +439,28 @@ index 0000000..364129b
 +  }
 +
 +  if (totals.size === 0) {
-+    return { linesRead: lines.length, recordsTouched: 0, rowsUpdated: 0 };
++    return rehearsal
++      ? { linesRead: lines.length, recordsTouched: 0, rowsUpdated: 0, dryRun: true }
++      : { linesRead: lines.length, recordsTouched: 0, rowsUpdated: 0 };
++  }
++
++  // A rehearsal reads and reports; it never opens a write transaction and never renames.
++  //
++  // `rowsUpdated` is a prediction, and the useful one: how many of the named records still
++  // exist. Echoing `recordsTouched` would overstate it exactly when it matters — a log full of
++  // ids that have since been archived or deleted folds to fewer rows than it names, and that
++  // gap is the thing an operator running a rehearsal wants to see before committing.
++  if (rehearsal) {
++    const db = new DatabaseSync(dbPath, { readOnly: true });
++    let rowsUpdated = 0;
++    try {
++      db.exec("PRAGMA busy_timeout = 5000");
++      const stmt = db.prepare("SELECT 1 FROM l1_records WHERE record_id = ?");
++      for (const id of totals.keys()) if (stmt.get(id) !== undefined) rowsUpdated += 1;
++    } finally {
++      db.close();
++    }
++    return { linesRead: lines.length, recordsTouched: totals.size, rowsUpdated, dryRun: true };
 +  }
 +
 +  const db = new DatabaseSync(dbPath);

@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import { exitCodeFor, missingFileTolerated, translateDb } from "../scripts/write-in-container.ts";
+import { exitCodeFor, forwardsFlag, missingFileTolerated, translateDb } from "../scripts/write-in-container.ts";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/write-in-container.ts", import.meta.url));
 
@@ -200,6 +200,74 @@ test("a missing access log is tolerated on fold and nothing else", () => {
   assert.equal(missingFileTolerated("--plan", "apply", true), false);
   assert.equal(missingFileTolerated("--log", "fold", false), false, "an untranslatable log is still a refusal");
   assert.equal(missingFileTolerated("--log", "apply", true), false);
+});
+
+// ── --dry-run is forwarded only where it means something ──
+//
+// The 2026-11-27 incident: `--dry-run` was forwarded to every command on the blanket claim that
+// all four understood it. `fold` accepted it and ignored it, so a rehearsal through this wrapper
+// folded production and returned 0. The fix has two halves that must both hold:
+//   - where the command implements it, the flag must actually reach the command line;
+//   - where it does not, the wrapper must refuse (exit 2) rather than pass a flag that will be
+//     swallowed. Silence is what made the original defect invisible.
+
+test("--dry-run is forwarded for exactly the commands that implement it", () => {
+  // The rule, tested directly rather than through the assembled command line. Reaching the
+  // command line requires `docker inspect` to succeed, so an end-to-end assertion would either
+  // need Docker or would have to point at the live database — the second is exactly the fold
+  // this change exists to prevent. The forwarding rule is pure; the wiring is one call away and
+  // the 2026-11-26 drill exercised it against a real container.
+  //
+  // The point of the map is that "understood" is per command, not global. `fold` used to be on
+  // the wrong side of it: the flag was forwarded, `fold` accepted it, and then folded.
+  assert.equal(forwardsFlag("--dry-run", "fold"), true);
+  assert.equal(forwardsFlag("--dry-run", "apply"), true);
+  assert.equal(forwardsFlag("--dry-run", "rollback"), true, "rollback-forgetting.mjs has its own --dry-run");
+  assert.equal(forwardsFlag("--dry-run", "integrity"), false, "db-probe.mjs never sees argv flags");
+});
+
+test("--allow-mass-eviction is apply-only", () => {
+  // Its meaning is "lift THIS command's 30% guard". On any other command it would be a no-op, and
+  // a no-op that looks like it took effect is the defect class above.
+  assert.equal(forwardsFlag("--allow-mass-eviction", "apply"), true);
+  assert.equal(forwardsFlag("--allow-mass-eviction", "fold"), false);
+  assert.equal(forwardsFlag("--allow-mass-eviction", "integrity"), false);
+  assert.equal(forwardsFlag("--allow-mass-eviction", "rollback"), false);
+});
+
+test("a withheld flag exits 2 and explains itself, rather than being swallowed", () => {
+  // The loud half. Before this change the wrapper forwarded `--dry-run` to every command and the
+  // flag vanished into a `fold`. An exit code and a reason are what make the next case visible.
+  const mount = mountDir();
+  try {
+    const r = run(["--cmd", "integrity", "--db", join(mount.path, "vectors.db"), "--dry-run"]);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /--dry-run is not forwarded for --cmd integrity/);
+    assert.match(r.stderr, /look like it took effect/, "say WHY, not just that it is refused");
+  } finally {
+    mount.cleanup();
+  }
+});
+
+test("a fold --dry-run parses through the wrapper without being refused", () => {
+  // The other direction: the flag must not be refused for the command that now implements it.
+  // Reaching "database not found" proves parsing accepted the flag and the fold was never run.
+  const mount = mountDir();
+  try {
+    const r = run([
+      "--cmd",
+      "fold",
+      "--db",
+      join(mount.path, "vectors.db"),
+      "--log",
+      join(mount.path, "a.jsonl"),
+      "--dry-run",
+    ]);
+    assert.doesNotMatch(r.stderr, /not forwarded/, r.stderr);
+    assert.match(r.stderr, /database not found/, "started, then stopped at the missing database");
+  } finally {
+    mount.cleanup();
+  }
 });
 
 test("a negative status is a plain failure, not a truncated 255", () => {

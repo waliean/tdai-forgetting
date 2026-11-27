@@ -8,6 +8,7 @@
  *   apply  - execute a saved plan, or a fresh one with --dry-run for a rehearsal
  *   audit  - show current states and recent runs
  *   fold   - fold the recall access log into access_count / last_access_time
+ *            (--dry-run reports what would be folded and writes nothing)
  *   coverage - report access-tracking coverage, the decay gate, and how much decay would move
  *   supersede - mark a record as contradicted by a newer one (dry-run unless --apply)
  *   invalidated - list every record currently marked invalid, so a mistake stays findable
@@ -71,6 +72,15 @@ const FOLD_RENAME_FAILURE_MESSAGE =
 const FOLD_OUTPUT_WARNING = "warning: log NOT archived — counters committed; do not fold again";
 const FOLD_SNAPSHOT_WARNING =
   "warning: --db looks like a snapshot copy — folding a copy only moves counters in the copy";
+/**
+ * Said on every rehearsed fold, because the report above it is otherwise identical to a real one.
+ *
+ * The numbers cannot distinguish the two — a dry run predicts exactly the counts a real fold
+ * would write — so the label is the only thing standing between an operator and the belief that
+ * work happened. Measured 2026-11-27: a `--dry-run` fold of production returned 0 and printed a
+ * normal-looking report while having moved five records' counters.
+ */
+const FOLD_DRY_RUN_NOTICE = "warning: dry run — nothing was written; the log was NOT archived";
 
 /**
  * Exit code 4 for a rejected supersede. Distinct from 1 (bad invocation) and 3 (the
@@ -128,7 +138,7 @@ Options:
   --user <id>            Filter to one user_id
   --out <path>           Write JSON output to a file
   --plan <path>          Read a previously saved plan (apply only)
-  --dry-run              Compute but do not write (apply only)
+  --dry-run              Compute but do not write (apply, migrate, fold)
   --notes <text>         Note stored on the run row (apply only)
   --max-evictions <n>    Cap how many records one plan may demote (plan, and apply without
                          --plan; default no cap). Refused together with --plan, because the
@@ -477,10 +487,19 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write("error: --log is required for fold\n");
       return 1;
     }
+    // `--dry-run` used to be accepted here and ignored. Measured on production 2026-11-27 00:40:
+    // a rehearsal moved five records' counters and archived the live log, and the report looked
+    // exactly like a completed fold. The flag is now honoured by foldAccessLog, which opens the
+    // database read-only and never renames.
+    const dryRun = values["dry-run"] === true;
     // One fold at a time. A scheduler ticking over a slow fold, or an operator running the
     // command while the scheduled one is in flight, would otherwise both read the same lines
     // and both add them to `access_count` — silently changing what gets evicted later.
-    const attempt = withFoldLock(logPath, "cli fold", () => foldAccessLog(dbPath, logPath, { now: foldClock() }));
+    // A dry run takes the lock too: it reads the same log, and a rehearsal that runs beside a
+    // live fold reports a state that never existed.
+    const attempt = withFoldLock(logPath, dryRun ? "cli fold --dry-run" : "cli fold", () =>
+      foldAccessLog(dbPath, logPath, { now: foldClock(), dryRun }),
+    );
     if (!attempt.locked) {
       const holder = attempt.contention.heldBy;
       process.stderr.write(
@@ -503,7 +522,11 @@ async function main(argv: string[]): Promise<number> {
     // fold would count every line twice. An empty or missing log archives nothing and
     // is a legitimate no-op — reporting that as failure would break the documented
     // "folding a missing log is a no-op" contract.
-    if (isRenameFailure(result)) {
+    //
+    // A dry run cannot fail this way: it never renames, so `isRenameFailure` must not be
+    // consulted for it. It returns true for "lines read, records touched, no archive path",
+    // which is precisely the shape of a successful rehearsal.
+    if (!dryRun && isRenameFailure(result)) {
       process.stderr.write(FOLD_RENAME_FAILURE_MESSAGE + "\n");
       return 3;
     }
@@ -674,6 +697,11 @@ async function main(argv: string[]): Promise<number> {
  * qualifies.
  */
 function isRenameFailure(result: FoldResult): boolean {
+  // A dry run never renames, so "no archive path" is its correct shape, not a failure. Without
+  // this guard the reporter printed "log NOT archived — counters committed; do not fold again"
+  // about a command that committed nothing — the most alarming line this tool can print, and
+  // false. The CLI's exit-code path guards `dryRun` separately; both call sites need it.
+  if (result.dryRun) return false;
   if (result.recordsTouched === 0) return false;
   return result.archivePath === undefined && result.linesRead > 0;
 }
@@ -682,13 +710,22 @@ function renderFold(result: FoldResult, dbPath: string): string {
   // "archived to" has four states, and only one of them is a problem. Collapsing
   // "nothing usable was folded" into "the rename failed" would put the alarming text in
   // front of an operator whose log simply held no usable lines.
-  const archived = result.archivePath
-    ? result.archivePath
-    : result.linesRead === 0
-      ? "(nothing to fold)"
-      : result.recordsTouched === 0
-        ? "(no usable line; log left in place)"
-        : FOLD_NOT_ARCHIVED;
+  //
+  // A dry run is a fifth state: it never renames, so it must not borrow the "(nothing to fold)"
+  // wording either. But "nothing to fold" is still the honest answer when the log really was
+  // empty — a rehearsal of an empty log should say the same thing a real fold would, plus the
+  // notice that nothing was written.
+  const archived = result.dryRun
+    ? result.linesRead === 0
+      ? "(dry run; nothing to fold)"
+      : "(dry run; the log is untouched)"
+    : result.archivePath
+      ? result.archivePath
+      : result.linesRead === 0
+        ? "(nothing to fold)"
+        : result.recordsTouched === 0
+          ? "(no usable line; log left in place)"
+          : FOLD_NOT_ARCHIVED;
   const lines = [
     `log lines     ${result.linesRead}`,
     `records       ${result.recordsTouched}`,
@@ -697,8 +734,11 @@ function renderFold(result: FoldResult, dbPath: string): string {
   ];
   // Folding a read-only snapshot is meaningless: the counters land in a throwaway copy
   // and the archived log is no longer on the operator's live path. Do not block it —
-  // a rehearsal on a copy is a legitimate thing to run — but say so.
-  if (isSelfOrWritableSnapshot(dbPath)) lines.push(FOLD_SNAPSHOT_WARNING);
+  // a rehearsal on a copy is a legitimate thing to run — but say so. A dry run needs no
+  // such warning: it treats a snapshot and the live database identically, which is the
+  // point of rehearsing on a copy in the first place.
+  if (!result.dryRun && isSelfOrWritableSnapshot(dbPath)) lines.push(FOLD_SNAPSHOT_WARNING);
+  if (result.dryRun) lines.push(FOLD_DRY_RUN_NOTICE);
   if (isRenameFailure(result)) lines.push(FOLD_OUTPUT_WARNING);
   return lines.join("\n") + "\n";
 }

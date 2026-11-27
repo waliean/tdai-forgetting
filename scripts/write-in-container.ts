@@ -54,18 +54,65 @@ const VALUE_FLAGS = new Set(["--cmd", "--db", "--log", "--plan", "--run", "--rec
 /**
  * Boolean flags passed straight through to the wrapped command.
  *
- * Deliberately short: the four wrapped commands understand `--dry-run` and
- * `--allow-mass-eviction` and nothing else that is also a flag. `--json`, `--out` and `--quota`
- * belong to other commands, and `--out` would name a path inside the container that the
- * operator cannot read back — passing it through would look like it worked. Unknown options are
- * a usage error.
+ * Deliberately short, and each entry is scoped to the commands that actually understand it:
+ * `--json`, `--out` and `--quota` belong to other commands, and `--out` would name a path inside
+ * the container that the operator cannot read back — passing it through would look like it
+ * worked. Unknown options are a usage error.
  *
  * `--allow-mass-eviction` is here because the runbook recommends this wrapper for `apply`, and
  * without it the documented escape hatch from the 30% refusal was unreachable through the
  * recommended tool: the guard's own error message says "re-run with --allow-mass-eviction",
  * and this wrapper answered "unknown option".
+ *
+ * `--dry-run` used to be forwarded unconditionally, under the blanket claim that "the four
+ * wrapped commands understand" it. That claim was false in the direction that mattered: `fold`
+ * accepted the flag and IGNORED it, so `--dry-run` through this wrapper folded production and
+ * returned 0 (measured 2026-11-27 00:40 — five records' counters moved and the live log was
+ * archived). `fold` now honours it (src/recall.ts, FoldOptions.dryRun), and the map below says
+ * per command whether the flag means anything, so the next one added cannot inherit the mistake.
  */
-const PASS_FLAGS = new Set(["--dry-run", "--allow-mass-eviction"]);
+const DRY_RUN_SUPPORTED: Record<string, boolean> = {
+  // Yes. Migrate opens read-only and prints the column diff; apply refuses to write; fold now
+  // computes the totals and predicts rows without opening a write transaction.
+  fold: true,
+  apply: true,
+  // Yes — measured, after a first draft of this map said no. `rollback-forgetting.mjs` accepts
+  // `--dry-run` (and `-n`) in its own flag parser (knownFlags at :76) and prints the fingerprint
+  // match count without opening a write transaction. Reading the wrapper was not enough to know
+  // this; the flag list belongs to the wrapped script.
+  rollback: true,
+  // No. `scripts/db-probe.mjs` takes a positional database path and reads nothing else from
+  // argv, so a flag does not reach it as an option — forwarding it would be accepted and
+  // ignored, which is the exact shape this map exists to prevent.
+  integrity: false,
+};
+/**
+ * Which boolean flags the wrapper forwards for which command.
+ *
+ * Split from a flat set so a flag can be forwarded where it is understood and refused where it
+ * would be silently swallowed. That is the whole lesson of the 2026-11-27 fold incident: a flag
+ * the tool accepts and then ignores is worse than an unknown option, because the unknown option
+ * fails loudly on the spot.
+ */
+const PASS_FLAGS = new Set(["--allow-mass-eviction"]);
+
+/**
+ * True when `flag` is a pass-through flag AND the given command understands it.
+ *
+ * `--allow-mass-eviction` is apply-only by nature (it lifts that command's own guard), so it is
+ * scoped the same way rather than riding along on every command.
+ *
+ * Exported because it is the whole rule this file got wrong, and the end-to-end shape cannot be
+ * asserted without a running container: reaching the assembled command line requires
+ * `docker inspect` to succeed first, so a test that tried it would either depend on Docker or
+ * quietly re-introduce the fold this change exists to prevent. The pure rule is testable; the
+ * wiring is the same call the drill exercises.
+ */
+export function forwardsFlag(flag: string, cmd: string): boolean {
+  if (flag === "--dry-run") return DRY_RUN_SUPPORTED[cmd] === true;
+  if (flag === "--allow-mass-eviction") return cmd === "apply";
+  return PASS_FLAGS.has(flag);
+}
 /**
  * Value-bearing pass-through flags. Forwarded as a pair, never path-translated.
  *
@@ -92,7 +139,8 @@ function usage(): string {
     "                      container, from the live corpus (that is the shape the runbook's",
     "                      dry-run uses, and the only shape where --max-evictions can bind)",
     "  --cmd rollback      requires --run <run_id>; optional --records id1,id2",
-    "  --dry-run           passed through where the wrapped command understands it",
+    "  --dry-run           passed through where the wrapped command implements it (fold, apply,",
+    "                      migrate, rollback); refused elsewhere rather than silently ignored",
     "  --notes <text>      passed through to apply (stored on the run row)",
     "  --max-evictions <n> passed through to plan/apply (cap on demotions per plan)",
     "  --allow-mass-eviction  passed through to apply (write a plan that moves >30% of the corpus)",
@@ -115,13 +163,15 @@ interface Parsed {
 
 function parse(argv: string[]): Parsed | number {
   const values = new Map<string, string>();
-  const pass: string[] = [];
+  // Boolean flags are collected first and judged after `--cmd` is known: whether `--dry-run`
+  // means anything depends on the command, and the flags may appear before it on the line.
+  const boolFlags: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] as string;
     const eq = arg.indexOf("=");
     const key = eq > 0 ? arg.slice(0, eq) : arg;
-    if (PASS_FLAGS.has(key)) {
-      pass.push(arg);
+    if (PASS_FLAGS.has(key) || key === "--dry-run") {
+      boolFlags.push(key);
       continue;
     }
     if (PASS_VALUE_FLAGS.has(key)) {
@@ -129,7 +179,7 @@ function parse(argv: string[]): Parsed | number {
       // would leave the next word to be read as another option, which used to fail with
       // "unknown option fix" — a usage error the operator could not act on.
       const value = eq > 0 ? arg.slice(eq + 1) : (argv[++i] ?? "");
-      pass.push(key, value);
+      values.set(`__pass__${key}`, value);
       continue;
     }
     if (!VALUE_FLAGS.has(key)) {
@@ -153,6 +203,28 @@ function parse(argv: string[]): Parsed | number {
   // corpus. Requiring `--plan` here made the wrapper unusable for it, which mattered as soon as
   // `--max-evictions` was passable — that cap only ever acts on a plan the planner builds.
   if (cmd === "rollback" && !values.get("--run")) return fail(EXIT_USAGE, "--cmd rollback requires --run <run_id>");
+
+  // Now that the command is known, forward only the flags it understands. A flag that would be
+  // swallowed is a usage error here, not a silent no-op: "accepted and ignored" is how
+  // `fold --dry-run` came to fold production.
+  const pass: string[] = [];
+  for (const key of boolFlags) {
+    if (!forwardsFlag(key, cmd)) {
+      return fail(
+        EXIT_USAGE,
+        `${key} is not forwarded for --cmd ${cmd}: the wrapped command does not implement it, ` +
+          `so passing it would look like it took effect.\n\n${usage()}`,
+      );
+    }
+    pass.push(key);
+  }
+  for (const key of PASS_VALUE_FLAGS) {
+    const value = values.get(`__pass__${key}`);
+    if (value !== undefined) {
+      values.delete(`__pass__${key}`);
+      pass.push(key, value);
+    }
+  }
 
   return {
     container: values.get("--container") || "tdai-memory-core",
