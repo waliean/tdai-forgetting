@@ -15,9 +15,11 @@
 
   The task action is `node scripts/write-in-container.ts --cmd fold`, not a bare `docker
   exec`, so the path translation and the mount checks are the same code the manual run uses.
-  Exit codes come back through unchanged: 0 ok, 2 usage, 3 the log could not be archived,
-  5 another fold holds the lock, anything else the wrapped command's own failure. Codes 3 and
-  5 are the two that need a human, and they are only distinguishable because
+  With `-Hidden` the action is `wscript.exe scripts\run-hidden.vbs "<workdir>" "<node>"
+  <the same arguments>`: same command, launched without a console window. The exit code
+  still comes back through unchanged either way — run-hidden.vbs forwards the child's code as
+  its own — so 0 ok, 2 usage, 3 the log could not be archived, 5 another fold holds the lock.
+  Codes 3 and 5 are the two that need a human, and they are only distinguishable because
   `write-in-container.ts` forwards the wrapped code instead of flattening it to 1.
 
   Registering does NOT run the fold. The trigger is anchored one interval in the future, so the
@@ -55,6 +57,31 @@ param(
   # at a container that mounts a *copy*, which is the only way to prove the scheduled path
   # works without folding production to find out.
   [string]$Container = '',
+  # Launch through scripts\run-hidden.vbs instead of pointing the task straight at node.exe.
+  #
+  # Why: node.exe is a console program, so a task action naming it pops a console window on the
+  # interactive desktop at every tick — measured 2026-11-25 19:02:10, on the one tick that also
+  # succeeded, which is how it was noticed. `wscript` starts it with no window.
+  #
+  # This switch exists so the repository has ONE answer to "what is the task's action". Before it,
+  # the registration script always wrote `node`, while the real task on this host had been
+  # hand-edited to run a vbs that nothing tracked or referenced — two sources of truth, and
+  # re-running this script would have silently un-done the fix. Registering .vbs and registering
+  # node now differ only by this flag.
+  [switch]$Hidden,
+  # Refuse to start on battery, and stop if the machine switches to it — the Task Scheduler's own
+  # defaults, and root cause #2 of the 2026-11-25 outage.
+  #
+  # Why the default is now "allowed": on a machine with a battery (this host has one; `Win32_Battery`
+  # reports `BatteryStatus=2` on mains) the default settings let the scheduler SKIP a tick silently.
+  # No `LastRunTime`, no error, `NumberOfMissedRuns` stays 0 — the tick simply does not exist, which
+  # is indistinguishable from "the schedule is fine" on every screen this repository can print.
+  # A fold is a few dozen milliseconds of `docker exec`; there is no battery reason to skip it.
+  #
+  # Kept as a switch, rather than deleted, so the outage can be reproduced deliberately: the drill
+  # that studies "what does a silently-skipped tick look like" needs exactly these two values, and
+  # hand-editing the file to get them is how the previous version drifted from the live task.
+  [switch]$RefuseOnBatteries,
   [switch]$Remove,
   [switch]$RunNow,
   [switch]$WhatIf
@@ -82,7 +109,21 @@ $argParts = @(
 if ($Container) { $argParts += @('--container', "`"$Container`"") }
 $argsLine = $argParts -join ' '
 
-$action = New-ScheduledTaskAction -Execute $node -Argument $argsLine -WorkingDirectory $repoFull
+$action = if ($Hidden) {
+  # wscript.exe runs the launcher, which runs `$node $argsLine`. The launcher takes the command
+  # as argv and forwards the child's exit code unchanged, so `LastTaskResult` keeps meaning what
+  # the header says it means. The whole command is passed through the .vbs arguments — quoting is
+  # the same job as on the direct path, and run-hidden.vbs is where it is done once, for good.
+  $launcher = Join-Path $repoFull 'scripts\run-hidden.vbs'
+  if (-not (Test-Path -LiteralPath $launcher)) {
+    throw "run-hidden.vbs not found under $repoFull\scripts — -Hidden needs it"
+  }
+  $quoted = @("`"$repoFull`"", "`"$node`"") + ($argParts -join ' ')
+  New-ScheduledTaskAction -Execute 'wscript.exe' `
+    -Argument "`"$launcher`" $quoted" -WorkingDirectory $repoFull
+} else {
+  New-ScheduledTaskAction -Execute $node -Argument $argsLine -WorkingDirectory $repoFull
+}
 # Anchored one interval ahead, not at "today 00:05". A `-Once -At` boundary in the past makes
 # the Task Scheduler fire the task immediately: measured 2026-11-23 with a probe task registered
 # at 20:55 whose trigger said 00:05 — it ran within five seconds and then again on every
@@ -91,11 +132,23 @@ $action = New-ScheduledTaskAction -Execute $node -Argument $argsLine -WorkingDir
 # does not do. `-At (Get-Date).AddMinutes($EveryMinutes)` makes the first tick a tick.
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes($EveryMinutes) `
   -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes)
-$settings = New-ScheduledTaskSettingsSet `
-  -StartWhenAvailable `
-  -DontStopOnIdleEnd `
-  -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
-  -MultipleInstances IgnoreNew
+$settings = if ($RefuseOnBatteries) {
+  # Reproducing the outage shape on purpose. `-AllowStartIfOnBatteries` and
+  # `-DontStopIfGoingOnBatteries` are what turn the two `<...OnBatteries>true` elements off.
+  New-ScheduledTaskSettingsSet `
+    -StartWhenAvailable `
+    -DontStopOnIdleEnd `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
+    -MultipleInstances IgnoreNew
+} else {
+  New-ScheduledTaskSettingsSet `
+    -StartWhenAvailable `
+    -DontStopOnIdleEnd `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
+    -MultipleInstances IgnoreNew
+}
 
 # Least privilege that still works: a scheduled task needs a logon type, and the fold only
 # needs to run `docker exec`. The current user is the one whose Docker context holds the
@@ -104,8 +157,18 @@ $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" 
 
 Write-Host "task      $TaskName"
 Write-Host "every     $EveryMinutes minute(s)"
-Write-Host "action    $node $argsLine"
+if ($Hidden) {
+  Write-Host "action    wscript.exe `"$repoFull\scripts\run-hidden.vbs`" -> $node $argsLine"
+} else {
+  Write-Host "action    $node $argsLine"
+}
 Write-Host "workdir   $repoFull"
+# Printed on every run, not only under -WhatIf. The two settings that decide whether a tick can
+# be silently skipped are invisible in `LastTaskResult` — a skipped tick leaves no trace at all —
+# so the registration output is the only place an operator can confirm them.
+$batteryStart = if ($settings.DisallowStartIfOnBatteries) { 'refused' } else { 'allowed' }
+$batteryStop = if ($settings.StopIfGoingOnBatteries) { 'refused' } else { 'allowed' }
+Write-Host "battery   start=$batteryStart stop=$batteryStop"
 
 if ($Remove) {
   if ($WhatIf) { Write-Host '(WhatIf: would unregister)'; exit 0 }

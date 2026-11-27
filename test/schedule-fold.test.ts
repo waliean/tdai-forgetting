@@ -128,6 +128,70 @@ test(
   },
 );
 
+test("-Hidden registers wscript.exe and the launcher, and nothing else changes", { skip: SKIP, timeout: 120_000 }, () => {
+  // The drift this closes: the registration script always wrote `node`, while the real task on
+  // this host ran a hand-written vbs that nothing in the repository tracked or referenced. Two
+  // sources of truth — and re-running the script would have silently reverted the fix that hid
+  // the console window. `-Hidden` is now the single switch that distinguishes the two actions.
+  const r = spawnSync(
+    PS as string,
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SCRIPT, "-RepoRoot", REPO, "-Hidden", "-WhatIf"],
+    { encoding: "utf8", timeout: 100_000 },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /action\s+wscript\.exe/, "the action must be wscript.exe, not node");
+  assert.match(r.stdout, /run-hidden\.vbs/);
+  // The fold command itself is unchanged — same wrapper, same paths. Only the launcher differs.
+  assert.match(r.stdout, /write-in-container\.ts/);
+  assert.match(r.stdout, /--cmd fold/);
+  assert.match(r.stdout, /--db\s+"E:\/dsh-data\/tdai-data\/core\/vectors\.db"/);
+  assert.match(r.stdout, /--log\s+"E:\/dsh-data\/tdai-data\/core\/recall-access\.jsonl"/);
+});
+
+test("without -Hidden the action stays the bare node command, so the old form still exists", { skip: SKIP, timeout: 120_000 }, () => {
+  // Both forms have to be registerable. Making `-Hidden` mandatory would strand any host that
+  // has not been given the launcher, and the drill in the runbook reaches for the direct form.
+  const r = spawnSync(
+    PS as string,
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SCRIPT, "-RepoRoot", REPO, "-WhatIf"],
+    { encoding: "utf8", timeout: 100_000 },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /action\s+.*node\.exe/);
+  assert.doesNotMatch(r.stdout, /wscript/, "the default must not silently switch launchers");
+});
+
+test("-Hidden carries the drill arguments too, so the scheduled path can be proved on a copy", { skip: SKIP, timeout: 120_000 }, () => {
+  // The drill is what proved this end to end: task -> wscript -> run-hidden.vbs -> node ->
+  // wrapper -> fold, aimed at a container mounting a copy, so "does the scheduled path work" is
+  // answerable without folding production to find out.
+  const r = spawnSync(
+    PS as string,
+    [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      SCRIPT,
+      "-RepoRoot",
+      REPO,
+      "-Hidden",
+      "-Container",
+      "tdai-fold-e2e",
+      "-DbPath",
+      "E:/scratch/e2e/vectors.db",
+      "-LogPath",
+      "E:/scratch/e2e/recall-access.jsonl",
+      "-WhatIf",
+    ],
+    { encoding: "utf8", timeout: 100_000 },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /action\s+wscript\.exe/);
+  assert.match(r.stdout, /--container "tdai-fold-e2e"/);
+  assert.match(r.stdout, /E:\/scratch\/e2e\/vectors\.db/);
+});
+
 test("the usage block names an interpreter that exists on this host", { skip: SKIP, timeout: 120_000 }, () => {
   // The header told the operator to run `pwsh -File`, and `pwsh` is not installed on this host:
   // the documented first command failed with "command not found". A usage block that no reader
