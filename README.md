@@ -1,5 +1,8 @@
 # tdai-forgetting
 
+[![CI](https://github.com/waliean/tdai-forgetting/actions/workflows/ci.yml/badge.svg)](https://github.com/waliean/tdai-forgetting/actions/workflows/ci.yml)
+![tests](https://img.shields.io/badge/tests-400%20pass-brightgreen) ![node](https://img.shields.io/badge/node-%E2%89%A5%2022.18-blue) [![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
+
 给 [TencentDB Agent Memory](https://github.com/TencentCloud/TencentDB-Agent-Memory)（tdai）补一套按价值淘汰的遗忘机制：检索层时间衰减、pin 豁免、冗余合并、配额驱动的软删除，全部带审计。
 
 现在不叫"遗忘"，叫"只增不减"。L1 原子记忆一旦写入就不会离开可召回集：唯一的清理器默认关闭，打开也是按 `updated_time` 一刀切——而 dedup 每次合并都会刷新这个字段，所以活得越久的记忆反而越删不掉。
