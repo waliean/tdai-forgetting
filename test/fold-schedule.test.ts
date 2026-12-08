@@ -145,6 +145,67 @@ test("null and found:false are different answers and are reported differently", 
   assert.equal(absent.status, "FAIL");
 });
 
+// ── exit 2 while the container is provably down ───────────────────────────────
+//
+// The 2026-12-03 shape: four consecutive ticks exited 2 between 16:46 and 21:06 because Docker
+// Desktop's logon autostart is off and nothing had started the containers. `foldSchedule` was
+// right to fail, but it could not say why, and `memoryStack` would have said the same cause a
+// second time. One cause, one FAIL: this line defers when — and only when — the stack is
+// provably down.
+
+function judgeWithStack(stack: "running" | "stopped" | "absent" | "engine-down", lastResult = 2) {
+  return judgeFoldSchedule(info({ lastResult }), {
+    now: NOW,
+    everyMinutes: 60,
+    taskName: "tdai-forgetting-fold",
+    stack,
+  });
+}
+
+test("exit 2 with the container stopped is a WARN: memoryStack owns the FAIL", () => {
+  const v = judgeWithStack("stopped");
+  assert.equal(v.status, "WARN", "two FAILs for one cause is what this exists to avoid");
+  assert.match(v.detail, /nothing to fold/);
+  assert.match(v.detail, /memoryStack/, "the detail must point at the line that carries the fix");
+});
+
+test("the downgrade covers all three not-running states", () => {
+  for (const stack of ["stopped", "absent", "engine-down"] as const) {
+    assert.equal(judgeWithStack(stack).status, "WARN", `${stack} must downgrade exit 2`);
+  }
+});
+
+test("the downgrade needs exit 2: another code with the stack down stays a FAIL", () => {
+  // 3 means the counters were committed and the log was not archived — a real fold failure that
+  // must not be mistaken for "there was nothing to do". A stopped container cannot produce it, so
+  // if it appears the stack being down is not the explanation.
+  for (const code of [1, 3, 5]) {
+    const v = judgeWithStack("stopped", code);
+    assert.equal(v.status, "FAIL", `exit ${code} must keep failing`);
+    assert.match(v.detail, new RegExp(`exit ${code}`));
+  }
+});
+
+test("a running container leaves exit 2 a plain FAIL", () => {
+  const v = judgeWithStack("running");
+  assert.equal(v.status, "FAIL");
+  assert.match(v.detail, /container is not running/, "the code's own meaning is the right one here");
+});
+
+test("a probe that could not ask does not soften the judgement", () => {
+  // `undefined` = the caller named no container; `null` = the probe could not run. Neither is
+  // evidence that the stack is down, and a blind spot must never turn a FAIL into a WARN.
+  for (const stack of [undefined, null] as const) {
+    const v = judgeFoldSchedule(info({ lastResult: 2 }), {
+      now: NOW,
+      everyMinutes: 60,
+      taskName: "tdai-forgetting-fold",
+      stack,
+    });
+    assert.equal(v.status, "FAIL", `stack=${String(stack)} must not downgrade`);
+  }
+});
+
 // ── parsing what the scheduler returns ────────────────────────────────────────
 
 test("the never-run sentinel is not reported as a run 26 years ago", () => {

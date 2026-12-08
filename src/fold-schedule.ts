@@ -30,6 +30,8 @@
 
 import { spawnSync } from "node:child_process";
 
+import type { StackState } from "./memory-stack.ts";
+
 /** What the scheduler says about one task. `found: false` means the name matched nothing. */
 export interface TaskInfo {
   found: boolean;
@@ -192,7 +194,22 @@ function ageText(fromMs: number, now: Date): string {
  */
 export function judgeFoldSchedule(
   info: TaskInfo | null,
-  opts: { now: Date; everyMinutes: number; taskName: string; unavailable?: string; graceFactor?: number },
+  opts: {
+    now: Date;
+    everyMinutes: number;
+    taskName: string;
+    unavailable?: string;
+    graceFactor?: number;
+    /**
+     * What the Docker probe said about the container this fold drains, or `undefined` when the
+     * caller did not ask. Only one combination changes the answer: exit 2 while the stack is
+     * provably down. See the comment on that branch.
+     *
+     * Type-only import: `memory-stack.ts` owns the vocabulary, so the two checks cannot drift
+     * apart into "stopped" in one file and "not running" in the other.
+     */
+    stack?: StackState | null;
+  },
 ): FoldScheduleVerdict {
   if (info === null) {
     return {
@@ -231,6 +248,28 @@ export function judgeFoldSchedule(
   // did not. Ordered before the staleness test because "it ran and failed" is more specific
   // than "it has not run recently", and both can be true.
   if (info.lastResult !== null && info.lastResult !== 0) {
+    // One cause, one FAIL. `exit 2` means "usage or a missing prerequisite" and the commonest
+    // prerequisite by far is the container: measured on production every tick between 2026-12-03
+    // 16:46 and 21:06 (four of them) exited 2 with the containers stopped, because Docker
+    // Desktop's logon autostart is off and nothing had started them yet. Reporting that as two
+    // FAILs — this line plus `memoryStack` — points a reader at two fixes for one cause, and the
+    // repository already paid for that once (see `pendingAccessLog`'s note about overlapping
+    // WARNs). So when the stack is provably down AND the code is the one that means "prerequisite
+    // missing", this line defers: WARN here, FAIL on `memoryStack`, whose message names the fix.
+    //
+    // Deliberately narrow. The downgrade needs all three of: this is exit 2, the probe ran and
+    // said the stack is not running, and the probe is not `null` (a probe that could not ask is a
+    // blind spot, and a blind spot must never soften a finding).
+    if (info.lastResult === 2 && opts.stack !== undefined && opts.stack !== null && opts.stack !== "running") {
+      return {
+        status: "WARN",
+        value: `exit 2`,
+        detail:
+          `task ${opts.taskName} last ran ${since} ago and exited 2 — the container it drains is ` +
+          `not running (${opts.stack}), so there was nothing to fold. The fold did not fail; the ` +
+          `service was off. memoryStack carries the fix`,
+      };
+    }
     return {
       status: "FAIL",
       value: `exit ${info.lastResult}`,

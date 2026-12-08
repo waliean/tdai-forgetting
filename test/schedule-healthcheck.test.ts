@@ -13,6 +13,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/schedule-healthcheck.ps1", import.meta.url));
@@ -49,6 +50,24 @@ test("the action carries the two arguments that make the check actually look", {
   assert.match(r.stdout, /--out "E:\/dsh-data\/tdai-data\/core\/healthcheck\.log"/);
   // `--log`: pendingAccessLog needs it or the age of a backlog is invisible.
   assert.match(r.stdout, /--log "E:\/dsh-data\/tdai-data\/core\/recall-access\.jsonl"/);
+});
+
+test("the action names the container, so the check can tell 'stack off' from 'schedule broken'", { skip: SKIP }, () => {
+  // 2026-12-03: four consecutive ticks exited 2 and every line said only "exit 2 — usage or a
+  // missing prerequisite". The containers had been stopped since the 16:46 reboot, and without
+  // `--container` no check could say so. Passing it here is what makes `memoryStack` look at all.
+  const r = run(["-RepoRoot", REPO, "-WhatIf"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--container tdai-memory-core/);
+  // Printed on its own line too, so a reader of a real registration run sees which container the
+  // task will be watching without parsing the action string.
+  assert.match(r.stdout, /^container tdai-memory-core$/m);
+
+  // A drill has to be able to point the whole path at a different container, the same way
+  // schedule-fold.ps1 does — otherwise the only way to test this is against production.
+  const other = run(["-RepoRoot", REPO, "-Container", "tdai-fold-e2e", "-WhatIf"]);
+  assert.equal(other.status, 0, other.stderr);
+  assert.match(other.stdout, /--container tdai-fold-e2e/);
 });
 
 test("it launches through the hidden launcher, not node directly", { skip: SKIP }, () => {
@@ -95,4 +114,17 @@ test("a nonexistent repo root is refused by name rather than registering a broke
   const r = run(["-RepoRoot", `${REPO}does-not-exist`, "-WhatIf"]);
   assert.notEqual(r.status, 0, "a missing repo root must not exit 0");
   assert.match(r.stdout + r.stderr, /does-not-exist|Cannot find|not found/);
+});
+
+test("the file keeps its UTF-8 BOM, which its own Chinese comments require", { skip: SKIP }, () => {
+  // Windows PowerShell 5.1 — the only PowerShell on this host — decodes a BOM-less script as ANSI
+  // (GBK here). Its comments contain Chinese, so without the BOM they become mojibake while the
+  // script still parses and exits 0: a silent corruption, not a crash. Measured 2026-12-03 while
+  // editing this very file, and the same trap is recorded in `recreate-memory-core.test.ts`.
+  const bytes = readFileSync(SCRIPT);
+  assert.deepEqual(
+    [...bytes.subarray(0, 3)],
+    [0xef, 0xbb, 0xbf],
+    "the file must stay UTF-8 with BOM; an editor that rewrites it drops the BOM silently",
+  );
 });

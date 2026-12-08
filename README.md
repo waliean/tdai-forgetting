@@ -24,7 +24,7 @@
 git clone https://github.com/<owner>/tdai-forgetting
 cd tdai-forgetting
 npm install
-npm test                      # 383 个测试（384 含 1 条平台跳过），Node 内置 test runner
+npm test                      # 400 个测试（401 含 1 条平台跳过），Node 内置 test runner
 ```
 
 对着你自己的 tdai 数据库跑（只读，不会写任何东西）：
@@ -148,7 +148,7 @@ src/                 遗忘引擎（打分 / pin / 冗余 / 计划 / 落库 / �
 src/l1-decay.ts      原样放进 MemoryCore 的纯函数，测试的就是上线的这份
 patches/             回灌 upstream 的补丁：0101–0103 按新布局重做（叠在 084bed45 上），0104 是访问追踪接线，0105 是失效过滤，0106 补上 invalid_at 列（0105 的 index 依赖它却没有创建者）；旧的 0001–0004 留在原处只作历史证据
 bench/               对照实验（合成语料、真实快照、受控过期语料）
-test/                383 个测试，node --test
+test/                400 个测试，node --test
 scripts/             运维工具：体检 / 体检定时 / 折叠定时 / 重嵌入 / 回退 / 容器内写库 / 容器重建 / 隐藏启动器
 docs/research/       业界遗忘机制调研
 docs/design/         缺口诊断与方案设计

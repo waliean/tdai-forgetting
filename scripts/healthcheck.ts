@@ -32,6 +32,7 @@ import { applyPins } from "../src/pin.ts";
 import { DEFAULT_EVICTION } from "../src/planner.ts";
 import { DEFAULT_DECAY, hasAccessSignal, trackingCoverage } from "../src/scoring.ts";
 import { judgeFoldSchedule, queryTaskInfo } from "../src/fold-schedule.ts";
+import { judgeMemoryStack, probeStack } from "../src/memory-stack.ts";
 
 type Status = "OK" | "WARN" | "FAIL" | "SKIP";
 
@@ -94,6 +95,15 @@ interface HealthOptions {
    * to fire once a day would silently make every check pass.
    */
   foldIntervalMinutes: number;
+  /**
+   * The container whose liveness this deployment depends on, or null when the caller did not
+   * name one.
+   *
+   * Not defaulted to `tdai-memory-core`, for the same reason `foldTask` is not defaulted: this
+   * check runs against fixture databases in CI and on hosts with no Docker at all, and a default
+   * would turn "no container here" into a FAIL on every one of them.
+   */
+  container: string | null;
 }
 
 function parseArgs(argv: string[]): HealthOptions {
@@ -109,6 +119,7 @@ function parseArgs(argv: string[]): HealthOptions {
     logPath: null,
     foldTask: null,
     foldIntervalMinutes: 60,
+    container: null,
   };
   const take = (i: number): string => argv[i + 1] ?? "";
   for (let i = 0; i < argv.length; i++) {
@@ -158,6 +169,10 @@ function parseArgs(argv: string[]): HealthOptions {
         break;
       case "--fold-interval":
         opts.foldIntervalMinutes = Number(inline ?? take(i));
+        if (inline === null) i++;
+        break;
+      case "--container":
+        opts.container = inline ?? take(i);
         if (inline === null) i++;
         break;
       default:
@@ -498,6 +513,7 @@ async function main(): Promise<void> {
   if (!dbPath) {
     process.stderr.write(
       "usage: node scripts/healthcheck.ts --db <path> [--log <access log>] " +
+        "[--fold-task <name>] [--container <name>] " +
         "[--verify-vectors --base-url <url> --model <name>]\n",
     );
     process.exit(2);
@@ -655,7 +671,37 @@ async function main(): Promise<void> {
       }
     }
 
-    // 1d. The scheduled fold: is the thing that drains 1c actually running?
+    // 1d. The container everything above depends on: is it running at all?
+    //
+    //     `foldSchedule` below can only say "the tick exited 2". Exit 2 is a shared code — usage
+    //     error, missing mount, container down — so a reader of that line cannot tell a broken
+    //     schedule from a service that is simply off. Measured 2026-12-03: four consecutive ticks
+    //     (17:16–20:16) exited 2 and every one of them was the second case; the containers had
+    //     been stopped since the 16:46 reboot because Docker Desktop's logon autostart is off
+    //     (`StartupApproved\Run\Docker Desktop` first byte 03, `settings-store.json`
+    //     `AutoStart=false`). Finding that took comparing boot events against `LastRunTime`.
+    //
+    //     Optional (`--container`), for the same reason `--fold-task` is: a fixture database and a
+    //     host with no Docker are legitimate states, and a default here would turn "this
+    //     deployment has no container" into a FAIL everywhere the check is run. Naming the
+    //     container is the statement that its liveness is part of this deployment's health.
+    const stackProbe = opts.container ? probeStack(opts.container) : null;
+    if (!opts.container) {
+      checks.push({
+        name: "memoryStack",
+        status: "SKIP",
+        value: "n/a",
+        detail: "not requested (--container <name>)",
+      });
+    } else {
+      const stackVerdict = judgeMemoryStack(stackProbe, {
+        container: opts.container,
+        unavailable: `could not ask Docker about ${opts.container} (docker not on PATH, or the name is not a container name)`,
+      });
+      checks.push({ name: "memoryStack", ...stackVerdict });
+    }
+
+    // 1e. The scheduled fold: is the thing that drains 1c actually running?
     //
     //     This is the check the 2026-11-25 incident earned. `fold` had been scheduled hourly
     //     for 42 hours and folded nothing: the containers were created with `--restart no` so a
@@ -681,6 +727,10 @@ async function main(): Promise<void> {
         now: new Date(),
         everyMinutes: opts.foldIntervalMinutes,
         taskName: opts.foldTask,
+        // The probe's answer, not a second probe: two `docker inspect` calls can disagree when the
+        // container starts between them, and one cause must not produce two FAILs. `null` when the
+        // caller named no container — a blind spot, which must not soften this judgement.
+        stack: stackProbe ? stackProbe.state : undefined,
         unavailable:
           process.platform === "win32"
             ? `could not query task ${opts.foldTask} (PowerShell unavailable, or the name is not a plain task name)`

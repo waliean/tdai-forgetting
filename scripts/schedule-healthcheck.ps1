@@ -50,6 +50,13 @@ param(
   # it — and a SKIP is not health, it is "did not look". Defaulting it here is what makes the
   # scheduled check actually watch the fold instead of politely declining to.
   [string]$FoldTask = 'tdai-forgetting-fold',
+  # The container the fold drains. Passed for the same reason, and learned the hard way on
+  # 2026-12-03: four consecutive ticks exited 2 and `foldSchedule` could only say "exit 2 — usage
+  # or a missing prerequisite", because exit 2 is a shared code. The containers had been stopped
+  # since the 16:46 reboot (Docker Desktop's logon autostart is off on this host), so the fold was
+  # right and the report was useless. With this, `memoryStack` names the real state and
+  # `foldSchedule` stays quiet about the cause it cannot see.
+  [string]$Container = 'tdai-memory-core',
   # Where each run's output is appended. Separate from the database directory's other `.log` files
   # so "what did the check say last night" is one file, not a search.
   [string]$OutLog = 'E:/dsh-data/tdai-data/core/healthcheck.log',
@@ -85,6 +92,7 @@ $argParts = @(
   '--db', "`"$DbPath`"",
   '--log', "`"$LogPath`"",
   '--fold-task', $FoldTask,
+  '--container', $Container,
   '--out', "`"$OutLog`""
 )
 $argsLine = $argParts -join ' '
@@ -122,6 +130,7 @@ Write-Host "task      $TaskName"
 Write-Host "every     $EveryMinutes minute(s)"
 Write-Host "action    wscript.exe `"$launcher`" -> $node $argsLine"
 Write-Host "workdir   $repoFull"
+Write-Host "container $Container"
 $batteryStart = if ($settings.DisallowStartIfOnBatteries) { 'refused' } else { 'allowed' }
 $batteryStop = if ($settings.StopIfGoingOnBatteries) { 'refused' } else { 'allowed' }
 Write-Host "battery   start=$batteryStart stop=$batteryStop"
