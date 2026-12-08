@@ -24,7 +24,7 @@
 需要 Node ≥ 22.18（内置 `node:sqlite` 加无标志的 TypeScript 支持；不装任何数据库驱动，也不装构建工具）。22.18 之前的 22.x 会直接报 `ERR_UNKNOWN_FILE_EXTENSION`——类型擦除在那一版才默认开启。
 
 ```bash
-git clone https://github.com/<owner>/tdai-forgetting
+git clone https://github.com/waliean/tdai-forgetting.git
 cd tdai-forgetting
 npm install
 npm test                      # 400 个测试（401 含 1 条平台跳过），Node 内置 test runner
